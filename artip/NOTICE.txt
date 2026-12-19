@@ -1,0 +1,4 @@
+ArtIP 0.4.1 Web · OpenGodAI · OpenGodAI@gmail.com
+Mediabunny 1.66.7 (MPL-2.0), see MPL.txt.
+Unmodified package file dist/bundles/mediabunny.min.mjs
+Source https://github.com/Vanilagy/mediabunny/tree/58f25e184a75d9a83406c5d2e5c20d385aee325f

@@ -1,0 +1,5288 @@
+import { policyHits, severe, provenance } from './policy.js'
+const $ = (id) => document.getElementById(id),
+  version = '0.4.1',
+  email = 'OpenGodAI@gmail.com'
+const icons = {
+  user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
+  ip: 'M7 3H5q-2 0-2 2v3m14-5h2q2 0 2 2v3M3 16v3q0 2 2 2h2m14-5v3q0 2-2 2h-2M9 9v2m6-2v2m-7 4q4 4 8 0',
+  spark: 'M10 3Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 3M19 2v6m-3-3h6',
+  works: 'M6 3h12M4 7h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V9q0-2 2-2M10 11v6l5-3Z',
+  plus: 'M5 12h14M12 5v14',
+  arrow: 'M3 12h17m-7-7 7 7-7 7',
+  next: 'M9 5l7 7-7 7',
+  close: 'M6 6l12 12M18 6 6 18',
+  mail: 'M3 5h18v14H3ZM3 6l9 7 9-7',
+  refresh: 'M20 10a8 8 0 1 0-1 7M20 4v6h-6',
+  link: 'M9 15l6-6M7 11l-2 2a4 4 0 0 0 6 6l2-2m-2-10 2-2a4 4 0 0 1 6 6l-2 2',
+  image:
+    'M6 3h12q3 0 3 3v12q0 3-3 3H6q-3 0-3-3V6q0-3 3-3M4 17l5-5 4 4 3-3 5 5M16 8a1 1 0 1 0 .1 0',
+  voice: 'M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4',
+  video: 'M5 5h9q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M16 10l6-4v12l-6-4',
+  save: 'M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5',
+}
+function el(tag, cls = '', ...children) {
+  const e = document.createElement(tag)
+  e.className = cls
+  e.append(...children)
+  return e
+}
+function icon(name) {
+  const i = el('i')
+  i.setAttribute('aria-hidden', 'true')
+  i.innerHTML = '<svg viewBox="0 0 24 24"><path d="' + icons[name] + '"/></svg>'
+  return i
+}
+document
+  .querySelectorAll('i[data-icon]')
+  .forEach((i) => i.replaceWith(icon(i.dataset.icon)))
+function on(e, fn) {
+  e.onclick = async () => {
+    e.disabled = true
+    try {
+      await fn()
+    } catch (err) {
+      error(err)
+    } finally {
+      e.disabled = false
+    }
+  }
+  return e
+}
+const button = (label, fn, cls = 'accent') => on(el('button', cls, label), fn)
+const body = $('sheetBody'),
+  sheet = $('sheet')
+let cleanup, cancelSpeech,
+  token = 0,
+  timer
+function toast(t) {
+  clearTimeout(timer)
+  $('toast').textContent = t
+  $('toast').hidden = false
+  timer = setTimeout(() => ($('toast').hidden = true), 3500)
+}
+function error(e) {
+  const msg =
+    e.name === 'QuotaExceededError'
+      ? '本机空间不足，请先备份并释放空间。'
+      : e.message || String(e)
+  if (!sheet.open) return toast(msg)
+  body.querySelector('.error')?.remove()
+  const p = el('p', 'error', msg)
+  body.append(p)
+  p.scrollIntoView({ block: 'nearest' })
+}
+function clearSheet() {
+  token++
+  document.querySelectorAll('video,audio').forEach((m) => m.pause())
+  body.querySelectorAll('video,audio').forEach((m) => {
+    m.removeAttribute('src')
+    m.load()
+  })
+  cleanup?.()
+  cleanup = null
+  body.replaceChildren()
+}
+function close() {
+  clearSheet()
+  sheet.close()
+}
+function show(title, ...items) {
+  clearSheet()
+  $('sheetTitle').textContent = title
+  body.append(...items)
+  if (!sheet.open) sheet.showModal()
+  sheet.scrollTop = 0
+  return token
+}
+sheet.oncancel = (e) => {
+  if (e.target !== sheet) return
+  e.preventDefault()
+  close()
+}
+$('close').onclick = close
+const ask = (title, text, fn) =>
+  show(title, el('p', 'meta', text), button('确认删除', fn, 'primary'))
+const uid = () => crypto.randomUUID()
+let db,
+  records = [],
+  active,
+  tab = 'ip',
+  urls = new Map(),
+  drafts = new Map(),
+  blocked = false
+const all = (kind) => records.filter((x) => x.kind === kind && !localToneRow(x)),
+  get = (id) => records.find((x) => x.id === id),
+  current = () => get(active),
+  assets = (kind) => all(kind).filter((x) => x.role === active)
+const types = {
+  image: ['形象', '拍照'],
+  voice: ['声音', '录音'],
+  video: ['视频', '拍摄'],
+}
+function dbOpen() {
+  return new Promise((resolve, reject) => {
+    const q = indexedDB.open('ArtIP', 1)
+    q.onupgradeneeded = () =>
+      q.result.createObjectStore('local', { keyPath: 'id' })
+    q.onsuccess = () => {
+      db = q.result
+      db.onversionchange = () => db.close()
+      resolve()
+    }
+    q.onerror = () => reject(q.error)
+  })
+}
+// A guarded mutation runs synchronously in the read's success callback, while
+// the same IndexedDB transaction still excludes writes from other windows.
+function tx(mode, fn, mutate, signal) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    const t = db.transaction('local', mode)
+    const store = t.objectStore('local')
+    let result, failure
+    const abort = (err) => {
+      failure ??= err
+      try { t.abort() } catch (err) {
+        // A finished transaction may still have its completion event queued.
+        if (err.name !== 'InvalidStateError') throw err
+      }
+    }
+    const cancel = () => abort(signal.reason)
+    const guard = (run) => () => {
+      if (signal?.aborted) return
+      try { run() } catch (err) { abort(err) }
+    }
+    signal?.addEventListener('abort', cancel)
+    t.onabort = () => {
+      signal?.removeEventListener('abort', cancel)
+      reject(failure || t.error || Error('本机保存失败'))
+    }
+    t.oncomplete = () => {
+      signal?.removeEventListener('abort', cancel)
+      resolve(mutate ? result : result?.result)
+    }
+    try {
+      const request = fn(store)
+      if (!mutate) result = request
+      else request.onsuccess = guard(() => {
+        result = mutate(store, request.result, guard)
+      })
+    } catch (err) {
+      abort(err)
+    }
+  })
+}
+function retainedRecords(local) {
+  // Suppress only the three seeded records. Keep users' own additions and jobs.
+  const withdrawn = 'e21b798e-4761-41d2-b972-37dabb3e4460'
+  const ids = new Set(['1', '2', '3'].map((n) => withdrawn.slice(0, -1) + n))
+  const retained = local.filter(
+    (x) => !(ids.has(x.id) && x.role === withdrawn && x.created === 1),
+  )
+  const hasWork = retained.some((x) => x.role === withdrawn)
+  return retained.filter(
+    (x) =>
+      x.id !== withdrawn ||
+      x.created !== 1 ||
+      hasWork ||
+      x.name !== '胡老板' ||
+      x.notes?.length,
+  )
+}
+async function load() {
+  const local = await tx('readonly', (s) => s.getAll())
+  records = retainedRecords(local).sort((a, b) => b.created - a.created)
+  if (!current()) active = all('role')[0]?.id
+  for (const [id, { url, version }] of urls)
+    if (version !== mediaVersion(get(id))) {
+      URL.revokeObjectURL(url)
+      urls.delete(id)
+    }
+}
+function staleData() {
+  throw Object.assign(Error('本机内容已变化。请刷新后重新核对。'), { name: 'StaleDataError' })
+}
+function addMedia(role, batch, approval) {
+  const prior = get(role)
+  // New recordings have no library inputs. Check the owner in the write
+  // transaction without loading every saved video into the preview.
+  const withInputs = approval?.inputs.length
+  return tx('readwrite', (s) => withInputs ? s.getAll() : s.get(role), (s, result, guard) => {
+    const rows = withInputs ? result : result ? [result] : []
+    const owner = approval ? checkApproval(rows, approval) : result
+    // A restore in another window can reuse a deleted role's key.
+    if (owner && prior && (owner.id !== role || owner.created !== prior.created ||
+        owner.restored !== prior.restored)) staleData()
+    if (owner?.kind !== 'role' && !batch.some((x) => x.kind === 'role' && x.id === role))
+      staleData()
+    for (const row of batch) {
+      const request = s.add(row)
+      // The transaction still owns the storage snapshot. Recheck just the
+      // live editor and consent while the add success callback can still abort.
+      if (approval?.signal) request.onsuccess = guard(() => {
+        if (!approval.valid()) staleData()
+      })
+    }
+  }, approval?.signal)
+}
+async function save(x, previous, approval) {
+  if (x.kind === 'role' || x.kind === 'account') {
+    await tx('readwrite', (s) => s.get(x.id), (s, stored) => {
+      if (JSON.stringify(stored) !== JSON.stringify(previous)) staleData()
+      if (previous) s.put(x)
+      else s.add(x)
+    })
+  } else {
+    if (x.kind === 'voice' && x.synthetic && x.origin) {
+      if (x.origin.reference) {
+        if (!approval?.inputs?.length) staleData()
+        approval = { ...approval, reference: x.origin.reference }
+      }
+      x.binding = await voiceBinding(x)
+    }
+    approval?.signal?.throwIfAborted()
+    if (approval?.reference) await verifyApproval(approval)
+    await addMedia(x.role, [x], approval)
+  }
+  await load()
+}
+// Media are append-only. IndexedDB returns new objects on every library reload.
+function recordMetadata(x) {
+  return JSON.stringify(x, (key, value) =>
+    (key === 'blob' || key === 'master') && value ? [value.type, value.size, value.lastModified] : value)
+}
+// A local decision applies to identical file bytes, even if another role
+// reimports them. No user-supplied media ID or backup row can name this key.
+function localToneRow(row) {
+  return row.kind === 'tonePolicy' || (typeof row.id === 'string' && row.id.startsWith('tone:'))
+}
+function toneKey(hash) {
+  if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) staleData()
+  return 'tone:' + hash
+}
+function toneVersion(value) {
+  return typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+}
+function validTonePolicy(row, id) {
+  return row?.id === id && row.kind === 'tonePolicy' && typeof row.disabled === 'boolean' &&
+    toneVersion(row.version) && Number.isSafeInteger(row.created)
+}
+function toneIssue(reference, row) {
+  if (row !== undefined) {
+    if (!validTonePolicy(row, toneKey(reference.sha256))) return '音色授权记录异常，无法继续使用。'
+    if (row.disabled) return '这段录音的音色已在本机停用。请改用普通话女声或选择其他录音。'
+  }
+  if (reference.policyVersion !== row?.version)
+    return '音色授权已变化。请刷新后重新选择录音并确认授权，旧配音不能再用于生成。'
+  return ''
+}
+function checkTone(reference, row) {
+  const issue = toneIssue(reference, row)
+  if (issue) throw Object.assign(Error(issue), { name: 'StaleDataError' })
+}
+async function setTonePolicy(source, hash, previous, disabled, valid) {
+  const id = toneKey(hash)
+  if (!valid() || source?.kind !== 'voice' || source.synthetic || typeof disabled !== 'boolean' ||
+      (previous !== undefined && !validTonePolicy(previous, id)) ||
+      disabled === (previous?.disabled ?? false)) staleData()
+  // Media rows are append-only. Check the stored bytes, then compare the
+  // source generation and old policy again in the write transaction.
+  const row = await tx('readonly', (s) => s.get(source.id))
+  if (recordMetadata(row) !== recordMetadata(source) ||
+      await recordingDigest(row.blob) !== hash || !valid()) staleData()
+  const next = { id, kind: 'tonePolicy', disabled, version: uid(), created: Date.now() }
+  if (!validTonePolicy(next, id)) staleData()
+  await tx('readwrite', (s) => s.getAll(), (s, rows, guard) => {
+    if (!valid() || recordMetadata(rows.find(x => x.id === id)) !== recordMetadata(previous) ||
+        recordMetadata(rows.find(x => x.id === source.id)) !== recordMetadata(source)) staleData()
+    s.put(next).onsuccess = guard(() => { if (!valid()) staleData() })
+  })
+  // No identifier or voice data crosses the channel. A missing notification
+  // cannot grant use: all subsequent checks read the database directly.
+  const channel = toneChannel()
+  if (channel) {
+    try { channel.postMessage('changed') } catch { /* notification only */ } finally { channel.close() }
+  }
+  return next
+}
+function toneChannel() {
+  try { return new window.BroadcastChannel('artip-tone-policy') } catch { return null }
+}
+async function verifyToneUse(reference) {
+  checkTone(reference, await tx('readonly', (s) => s.get(toneKey(reference.sha256))))
+}
+function watchTone(reference, signal, stop, player) {
+  if (!reference || signal.aborted) return
+  const channel = toneChannel()
+  let active = true
+  const check = async () => {
+    if (!active) return
+    try {
+      await verifyToneUse(reference)
+    } catch {
+      if (active) stop()
+    }
+  }
+  if (channel) channel.onmessage = check
+  // Background tabs may miss messages. Recheck an unsaved preview on
+  // playback, on return and while it remains open, even without a channel.
+  if (player) {
+    player.onplay = check
+    window.addEventListener('focus', check)
+  }
+  const timer = player && window.setInterval?.(check, 1500)
+  const release = () => {
+    active = false
+    signal.removeEventListener('abort', release)
+    channel?.close()
+    if (player) {
+      player.onplay = null
+      window.removeEventListener('focus', check)
+      window.clearInterval?.(timer)
+    }
+  }
+  signal.addEventListener('abort', release, { once: true })
+  return release
+}
+
+// A frame can wait in the import dialog after capture. Recheck the source
+// bytes before saving, then guard its record generation in the write.
+async function verifyVideoSource(source, valid) {
+  const row = await tx('readonly', (s) => s.get(source.id))
+  if (!valid() || recordMetadata(row) !== recordMetadata(source)) staleData()
+  const file = source.blob, block = 2 * 1024 * 1024
+  for (let i = 0; i < file.size; i += block) {
+    if (!valid()) staleData()
+    if (await sha256(file.slice(i, i + block)) !==
+        await sha256(row.blob.slice(i, i + block))) staleData()
+  }
+  if (!valid()) staleData()
+}
+// Recheck inside the write transaction too. A library refresh after saving is
+// too late to catch a reference removed by another window.
+function checkApproval(rows, { owner, inputs, reference, valid }) {
+  if (owner?.kind !== 'role') staleData()
+  const found = rows.find((x) => x.id === owner.id)
+  if (found?.kind !== 'role' || found.created !== owner.created ||
+      found.name !== owner.name || found.restored !== owner.restored || !valid()) staleData()
+  if (reference) {
+    if (!inputs.some((x) => x?.id === reference.id)) staleData()
+    const id = toneKey(reference.sha256)
+    checkTone(reference, rows.find(x => x.id === id))
+  }
+  for (const input of inputs) {
+    if (!input) staleData()
+    const row = rows.find((x) => x.id === input.id)
+    if (input.role !== owner.id || recordMetadata(row) !== recordMetadata(input)) staleData()
+  }
+  return found
+}
+async function verifyApproval(approval) {
+  const ref = approval.reference
+  if (ref) {
+    // Digest outside the IndexedDB transaction. The final check below and
+    // the write transaction both recheck the append-only record generation.
+    const source = await tx('readonly', (s) => s.get(ref.id))
+    if (!isRecording(source, approval.owner.id, ref) ||
+        recordMetadata(source) !== recordMetadata(approval.inputs.find((x) => x?.id === ref.id)) ||
+        await recordingDigest(source.blob) !== ref.sha256) staleData()
+  }
+  return tx('readonly', (s) => s.getAll(), (_, rows) => checkApproval(rows, approval))
+}
+// wave() writes a single LIST/INFO/ICMT after the float samples. Only inspect
+// that location, regardless of the file name or MIME type. No PCM scan.
+async function markedVoice(blob) {
+  if (!blob) staleData()
+  if (blob.size < 64) return false
+  const header = await blob.slice(0, 44).arrayBuffer()
+  const ascii = new TextDecoder('latin1')
+  const magic = ascii.decode(header)
+  if (magic.startsWith('ftyp', 4)) {
+    const { markedMP4 } = await import('/artip/render.js')
+    return markedMP4(blob)
+  }
+  if (!magic.startsWith('RIFF') || !magic.startsWith('WAVEfmt ', 8) ||
+      !magic.startsWith('data', 36)) return false
+  const at = 44 + new DataView(header).getUint32(40, true)
+  if (at + 20 >= blob.size) return false
+  const info = ascii.decode(await blob.slice(at, at + 4096).arrayBuffer())
+  if (!info.startsWith('LIST') || !info.startsWith('INFOICMT', 8)) return false
+  try { return JSON.parse(info.slice(20).split('\0')[0])?.AIGC?.Label === '1' }
+  catch { return false }
+}
+async function requireRecording(blob) {
+  if (await markedVoice(blob))
+    throw Error('文件带有生成合成标识。请从原角色的声音库选用，或按当前文案重新配音。')
+}
+function isRecording(source, role, ref) {
+  return source?.kind === 'voice' && !source.synthetic && source.role === role &&
+    source.created === ref.created && source.id === ref.id
+}
+async function recordingDigest(blob) {
+  if (!blob?.size) staleData()
+  if (blob.size > 24 * 1024 * 1024) throw Error('参考录音过大，请选用 24 MB 以内的片段。')
+  return sha256(blob)
+}
+async function sha256(blob) {
+  const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+// An integrity check for backup mix-ups. It cannot authenticate an external
+// author or turn a recording into proof of permission.
+async function voiceBinding(item) {
+  if (item.blob.size > 24 * 1024 * 1024) throw Error('配音文件过大。')
+  const fields = JSON.stringify([item.role, item.script, item.origin])
+  return sha256(new Blob([fields, item.blob]))
+}
+// Hash the pair in fixed blocks so verifying a minute-long movie never
+// requires loading the entire file into a WebView ArrayBuffer.
+async function masterBinding(item, valid = () => true) {
+  const { blob, master, recipe } = item
+  const frames = Math.round(Number(recipe?.seconds) * 30)
+  const check = (ok) => {
+    if (!valid()) staleData()
+    if (!ok) throw Error('视频与 WAV 母带不完整或不匹配。')
+  }
+  check(item.kind === 'job' && blob?.size && blob.type === 'video/mp4' &&
+    master?.type === 'audio/wav' && master.size >= 44 && master.size <= 96 * 1024 * 1024 &&
+    frames >= 30 && frames <= 1800 && recipe.speaker && recipe.speaker !== 'mute' &&
+    recipe.script === item.script && recipe.visual === item.visual)
+  const header = await master.slice(0, 44).arrayBuffer()
+  const data = new DataView(header), magic = new TextDecoder('latin1').decode(header)
+  const channels = data.getUint16(22, true), rate = data.getUint32(24, true)
+  const bytes = data.getUint32(40, true), end = 44 + bytes
+  check(magic.startsWith('RIFF') && magic.startsWith('WAVEfmt ', 8) && magic.startsWith('data', 36) &&
+    data.getUint32(4, true) + 8 === master.size && data.getUint32(16, true) === 16 &&
+    data.getUint16(20, true) === 3 && data.getUint16(34, true) === 32 &&
+    channels >= 1 && channels <= 32 && rate >= 3000 && rate <= 384000 &&
+    data.getUint16(32, true) === channels * 4 && data.getUint32(28, true) === rate * channels * 4 &&
+    bytes === Math.round(frames * rate / 30) * channels * 4 && end <= master.size &&
+    master.size - end <= 4096)
+  if (end !== master.size) check(await markedVoice(master))
+  const hashes = ['ArtIP-pair-1', item.id, item.role, item.created, item.visual, item.script,
+    editSettings(recipe), blob.size, master.size]
+  const block = 2 * 1024 * 1024
+  for (const file of [blob, master]) {
+    for (let i = 0; i < file.size; i += block) {
+      check(true)
+      hashes.push(await sha256(file.slice(i, i + block)))
+    }
+  }
+  const seal = await sha256(new Blob([JSON.stringify(hashes)]))
+  check(true)
+  return seal
+}
+
+async function verifyPair(item, valid) {
+  if (!/^[a-f0-9]{64}$/.test(item.masterSeal) ||
+      await masterBinding(item, valid) !== item.masterSeal)
+    throw Error('视频与 WAV 母带校验失败，未使用这份记录。')
+}
+
+function deleteSnapshot(confirmed, matches) {
+  // Compare role metadata so a newly saved draft or rename cannot be lost.
+  const expected = new Map(confirmed.map((x) => [x.id, recordMetadata(x)]))
+  return tx('readwrite', (s) => s.getAll(), (s, rows) => {
+    const visible = retainedRecords(rows)
+    const found = matches ? visible.filter(matches) : visible
+    if (found.length !== expected.size ||
+        found.some((x) => expected.get(x.id) !== recordMetadata(x))) staleData()
+    if (matches) {
+      for (const id of expected.keys()) s.delete(id)
+    } else s.clear()
+  })
+}
+function remove(item) {
+  const matches = (x) => !localToneRow(x) && (x.id === item.id || x.role === item.id)
+  const confirmed = records.filter(matches)
+  const films = pendingFilms().filter((j) => j.role === item.id)
+  ask(
+    '删除本机内容',
+    item.name +
+      ' · 将删除 ' +
+      confirmed.length +
+      ' 条本机记录' +
+      (films.length ? '及 ' + films.length + ' 条旧任务记录' : '') +
+      '，包括关联内容，无法撤销。请先导出需要的文件。',
+    async () => {
+      await deleteSnapshot(confirmed, matches)
+      drafts.delete(item.id)
+      if (films.length)
+        localStorage.setItem(
+          'artip-film',
+          JSON.stringify(pendingFilms().filter((j) =>
+            !films.some((old) => JSON.stringify(old) === JSON.stringify(j)))),
+        )
+      await load()
+      close()
+      draw()
+    },
+  )
+}
+function mediaVersion(x) {
+  // A newly loaded same-size recording can have identical display metadata.
+  return x?.kind === 'voice' ? x.blob : recordMetadata(x)
+}
+function src(x) {
+  const cached = urls.get(x.id), version = mediaVersion(x)
+  if (cached && cached.version === version) return cached.url
+  if (cached) URL.revokeObjectURL(cached.url)
+  const url = URL.createObjectURL(x.blob)
+  urls.set(x.id, { url, version })
+  return url
+}
+function media(kind, url, name = '', visual) {
+  const m = el(kind === 'image' ? 'img' : kind === 'voice' ? 'audio' : 'video')
+  if (kind === 'image') m.alt = name
+  else {
+    m.controls = true
+    m.preload = 'metadata'
+    m.playsInline = true
+    const cover = kind === 'job' && get(visual)
+    if (cover?.kind === 'image') m.poster = src(cover)
+  }
+  m.src = url
+  return m
+}
+function download(url, name, text = '保存到文件') {
+  const a = el('a', 'primary', text)
+  a.href = url
+  a.download = name
+  return a
+}
+async function listenMaster(x, withPicture = false) {
+  const key = show(withPicture ? '母带同步回看' : '无损母带',
+    el('p', 'tip', '正在核对视频和 WAV 母带…'))
+  const controller = new AbortController()
+  const { signal } = controller
+  const valid = () => key === token && !signal.aborted
+  let player, url
+  const leave = () => { if (valid()) close() }
+  const release = () => {
+    controller.abort()
+    player?.pause()
+    if (url) URL.revokeObjectURL(url)
+    url = undefined
+  }
+  cleanup = release
+  window.addEventListener('pagehide', leave, { signal })
+  const back = () => button('返回作品', () => details(x))
+  const fail = (err) => {
+    if (!valid()) return
+    release()
+    body.replaceChildren(back())
+    error(err)
+  }
+  const snapshot = async () => {
+    const row = await tx('readonly', (s) => s.get(x.id))
+    if (!valid() || recordMetadata(row) !== recordMetadata(x)) staleData()
+    return row
+  }
+  // Play the verified immutable Blob. Picker and write callbacks also
+  // check the generation, without rereading a whole movie per chunk.
+  const verify = async () => {
+    const row = await snapshot()
+    await verifyPair(row, valid)
+    await snapshot()
+    return row
+  }
+  try {
+    const job = await verify()
+    const marked = await markedVoice(job.master)
+    if (!valid()) return
+    url = URL.createObjectURL(job.master)
+    player = media('voice', url)
+    player.addEventListener('error', () => fail(Error('本机无法播放这份 WAV 母带。')), { signal })
+    const note = marked ? '本作品带有 AI 生成合成标识，可能仅文案使用了 AI。' : ''
+    if (withPicture) {
+      const { reviewFrames } = await import('/artip/render.js')
+      if (!valid()) return
+      const screen = el('canvas')
+      screen.setAttribute('aria-label', '作品画面')
+      await reviewFrames(job, screen, player, signal, fail)
+      await snapshot()
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) player.pause()
+      }, { signal })
+      body.replaceChildren(screen, player,
+        el('p', 'tip', note + '画面跟随无损母带播放。下载的 MP4 使用压缩音轨，播放效果可能不同。'),
+        back())
+      return
+    }
+    body.replaceChildren(
+      el('strong', '', x.name),
+      el('p', 'tip', note +
+        '这是成片压缩前的混音，保留了剪辑、音量调整和尾部留白。'),
+      player,
+      el('p', 'tip', 'WAV · 32 位浮点 · ' + (x.master.size / 1048576).toFixed(2) + ' MB'),
+      button('保存 WAV 母带', async () => {
+        await verify()
+        if (!valid()) return
+        const link = download(url, 'ArtIP-' + x.created + '.wav')
+        link.verifyExport = snapshot
+        body.append(link)
+        try { link.click() } finally { link.remove() }
+      }, 'primary'),
+      back(),
+    )
+  } catch (e) {
+    fail(e)
+  }
+}
+
+function reviewButton(job) {
+  return button('母带同步回看', () => listenMaster(job, true), 'master-action')
+}
+
+async function toneSettings(source) {
+  const key = show('音色使用设置', el('p', 'meta', '正在核对本机录音…'))
+  const valid = () => key === token && recordMetadata(get(source.id)) === recordMetadata(source)
+  const leave = () => { if (key === token) close() }
+  window.addEventListener('pagehide', leave)
+  cleanup = () => window.removeEventListener('pagehide', leave)
+  try {
+    const hash = await recordingDigest(source.blob)
+    const id = toneKey(hash)
+    const previous = await tx('readonly', (s) => s.get(id))
+    if (!valid()) {
+      if (key === token) staleData()
+      return
+    }
+    if (previous !== undefined && !validTonePolicy(previous, id)) staleData()
+    const suspended = previous?.disabled === true
+    body.replaceChildren(
+      el('p', 'copy', source.name),
+      el('p', suspended ? 'riskNote' : 'tip', suspended
+        ? '本机已停用这段音色。重新允许后仍需逐次确认授权，旧配音不能再用于生成。'
+        : '每次使用都需要确认授权。停用后，不能再用这段录音合成音色，之前用它合成的配音也不能再生成作品。'),
+      el('p', 'meta', '适用于本机所有角色中内容完全相同的录音。改名、删除或从备份恢复不会重置。重新录制或转码的文件无法识别。'),
+      el('p', 'meta', '原声剪辑、已存文件和作品仍保留。设置仅存于当前应用或网站，不随备份迁移，清空全部数据后失效。'),
+    )
+    const renewal = suspended && consent('已重新取得本人或相关成年人的明确授权，允许本机再次使用这段录音合成音色。')
+    if (renewal) body.append(renewal.node)
+    body.append(
+      button(suspended ? '重新允许使用' : '停用这段音色', async () => {
+        if (!valid()) {
+          if (key === token) staleData()
+          return
+        }
+        if (renewal && !renewal.box.checked) throw Error('请先确认已重新取得授权。')
+        const confirmed = () => valid() && (!renewal || renewal.box.checked)
+        try {
+          await setTonePolicy(source, hash, previous, !suspended, confirmed)
+          await load()
+          if (key !== token) return
+          close()
+          draw()
+          toast(suspended ? '已允许重新配音，每次仍需确认授权' : '这段音色已在本机停用')
+        } catch (err) {
+          if (key === token) throw err
+        }
+      }, suspended ? 'primary' : 'danger'),
+      button('返回', () => { if (valid()) details(source) }),
+    )
+  } catch (err) {
+    if (key === token) body.replaceChildren(el('p', 'error', err.message))
+  }
+}
+
+function details(x) {
+  const m = media(x.kind, src(x), x.name, x.visual || x.recipe?.visual)
+  show(x.kind === 'job' ? '我的作品' : types[x.kind][0], el('p', '', x.name), m)
+  if (x.kind === 'voice' && !x.synthetic && x.blob.size <= 24 * 1024 * 1024)
+    body.append(button('音色使用设置', () => toneSettings(x)))
+  if (x.kind === 'job')
+    body.append(el('p', 'tip', x.metrics || ''), el('p', 'tip', x.script))
+  if (x.kind === 'job' && x.master)
+    body.append(reviewButton(x), button('回听与保存 WAV 母带', () => listenMaster(x), 'master-action'))
+  if (x.kind === 'video')
+    body.append(
+      button('提取形象和原声 · 改稿', () => movieForm(x.blob, x), 'primary'),
+      button('暂停并提取当前帧为形象', () => frame(m, x)),
+    )
+  body.append(
+    download(src(x), x.kind === 'job' ? 'ArtIP-' + x.created + '.mp4' : x.name),
+    button('删除', () => remove(x), 'danger'),
+  )
+}
+async function frame(m, source) {
+  m.pause()
+  if (m.readyState < 2) throw Error('请先播放视频')
+  if (source?.kind !== 'video' || !source.blob?.size) staleData()
+  source = { ...source }
+  const task = captureScope()
+  const valid = () => task.valid() && m.isConnected && source.role === active &&
+    recordMetadata(get(source.id)) === recordMetadata(source)
+  let blob
+  try {
+    if (!valid()) return
+    blob = await captureFrame(m, source.blob)
+    if (!valid()) return
+  } catch (err) {
+    if (valid()) throw err
+    return
+  } finally {
+    task.finish()
+  }
+  add(
+    'image',
+    new File([blob], '形象-' + Date.now() + '.png', { type: 'image/png' }),
+    source,
+  )
+}
+function textField(value, placeholder) {
+  const f = el('input')
+  f.value = value
+  f.placeholder = placeholder
+  f.maxLength = 28
+  return f
+}
+function roleForm(edit = false, after) {
+  const role = edit ? current() : null,
+    f = textField(role?.name || '', '输入角色名称')
+  show(
+    edit ? '编辑角色' : '新建角色',
+    f,
+    button(
+      '保存角色',
+      async () => {
+        const name = f.value.trim()
+        if (
+          !name ||
+          all('role').some((x) => x.name === name && x.id !== role?.id)
+        )
+          throw Error('请输入未使用的角色名称')
+        const item = {
+          id: uid(),
+          kind: 'role',
+          created: Date.now(),
+          ...role,
+          name,
+        }
+        const pending = !current() ? drafts.get(undefined) : null
+        await tx('readwrite', (s) => s.getAll(), (s, rows) => {
+          if (rows.some((x) => x.kind === 'role' && x.name === name && x.id !== item.id))
+            staleData()
+          if (role) {
+            if (JSON.stringify(rows.find((x) => x.id === item.id)) !== JSON.stringify(role)) staleData()
+            s.put(item)
+          } else s.add(item)
+        })
+        await load()
+        active = item.id
+        if (pending) {
+          drafts.set(active, pending)
+          drafts.delete(undefined)
+        }
+        close()
+        draw()
+        after?.()
+      },
+      'primary',
+    ),
+  )
+  if (edit) body.append(button('删除角色', () => remove(role), 'danger'))
+  f.focus()
+}
+function withRole(fn) {
+  if (current()) fn()
+  else roleForm(false, fn)
+}
+function picker(label, accept, capture, fn) {
+  if (capture && androidApp) {
+    if (accept === 'image/*')
+      return button(label, () => photoCapture(fn), 'small dark')
+    if (accept === 'video/*')
+      return button(
+        label,
+        () => withRole(() => shoot().catch(error)),
+        'small dark',
+      )
+  }
+  const f = el('input')
+  f.type = 'file'
+  f.accept = accept
+  if (capture) f.setAttribute('capture', 'user')
+  let selection
+  f.onclick = f.ondrop = () => {
+    if (f.disabled || !f.isConnected || selection?.valid()) return false
+    selection?.finish()
+    selection = captureScope()
+  }
+  f.oncancel = () => selection?.finish()
+  f.onchange = async () => {
+    if (f.disabled) return
+    const task = selection, file = f.files[0]
+    selection = null
+    f.value = ''
+    if (!file || !task?.valid() || !f.isConnected) return task?.finish()
+    f.disabled = true
+    try {
+      await fn(file)
+    } catch (e) {
+      if (task.valid()) error(e)
+    } finally {
+      task.finish()
+      f.disabled = false
+    }
+  }
+  return el('label', 'small dark', label, f)
+}
+// A picker can open on top of a local preview. Canceling only the picker
+// restores the preview's cleanup, while leaving the page releases both.
+function captureScope(dispose) {
+  const key = token, role = active, page = tab
+  const owner = { ...current() }, original = drafts.get(role)
+  const { script, visual, speaker, cuts, seconds, reference } = original || {}
+  const previous = cleanup
+  let done = false
+  const valid = () => {
+    if (done || token !== key || active !== role || tab !== page) return false
+    const row = current()
+    return row?.id === owner.id && row?.kind === owner.kind && row?.name === owner.name &&
+      row?.created === owner.created && row?.restored === owner.restored &&
+      drafts.get(role) === original && original?.script === script &&
+      original?.visual === visual && original?.speaker === speaker && original?.cuts === cuts &&
+      original?.seconds === seconds && original?.reference === reference
+  }
+  const leave = () => {
+    if (token === key) close()
+  }
+  const finish = () => {
+    if (done) return
+    done = true
+    window.removeEventListener('pagehide', leave)
+    if (cleanup === clear) cleanup = previous
+    dispose?.()
+  }
+  const clear = () => {
+    finish()
+    previous?.()
+  }
+  window.addEventListener('pagehide', leave)
+  cleanup = clear
+  return { valid, finish, owner }
+}
+function stopTracks(stream) {
+  stream?.getTracks().forEach((t) => t.stop())
+}
+function add(kind, file, source, design) {
+  if (kind === 'video' && file && !source) return movieForm(file)
+  const [name, action] = types[kind],
+    accept = (kind === 'voice' ? 'audio' : kind) + '/*'
+  const row = el(
+    'div',
+    'split',
+    picker('本机选择', accept, false, (f) => add(kind, f)),
+  )
+  if (
+    kind === 'voice' &&
+    navigator.mediaDevices?.getUserMedia &&
+    window.AudioContext
+  )
+    row.append(button('开始录音', record, 'small dark'))
+  else row.append(picker(action, accept, true, (f) => add(kind, f)))
+  if (file && (!file.size || !file.type.startsWith(accept.slice(0, -1)) || file.type.includes('svg')))
+    throw Error('请选择有效的' + name + '文件')
+  show(
+    '添加' + name,
+    row,
+    el('p', 'tip', '导入时只保存到本机。请选择已获授权的素材。'),
+  )
+  if (!file) return
+  const role = active, d = draft()
+  const url = URL.createObjectURL(file)
+  const controller = source ? new AbortController() : null
+  const preview = captureScope(() => {
+    controller?.abort()
+    URL.revokeObjectURL(url)
+  })
+  // Check the exact previewed draft, including edits within a cut. A new
+  // sheet or role cannot claim a recording while the save is queued.
+  const snapshot = JSON.stringify(d)
+  const approval = {
+    owner: preview.owner, inputs: source ? [source] : [], signal: controller?.signal,
+    valid: () => preview.valid() && JSON.stringify(d) === snapshot,
+  }
+  const m = media(kind, url, file.name)
+  m.onerror = () => {
+    if (body.contains(m)) error(Error('此浏览器无法预览，请换用可播放的文件。'))
+  }
+  if (design) body.append(el('p', 'tip', design.voice
+    ? '静态设计稿已通过自动检查。保存后选用同一原片的参考音频，口形不随音轨变化。请核对人物和场景。'
+    : '静态设计稿已通过自动检查。未找到配对原声，将按无声保存。请核对人物和场景。'))
+  body.append(
+    m,
+    el('p', 'meta', file.name),
+    button(
+      '保存到「' + current().name + '」',
+      async () => {
+        if (!approval.valid()) return
+        const item = {
+          id: uid(),
+          role,
+          name: file.name,
+          kind,
+          created: Date.now(),
+          blob: file,
+          ...(design ? { design: true } : {}),
+        }
+        try {
+          if (kind === 'voice') {
+            await requireRecording(file)
+            if (!approval.valid()) return
+          }
+          if (source) await verifyVideoSource(source, approval.valid)
+          await save(item, undefined, approval)
+        } catch (e) {
+          if (approval.valid()) throw e
+          return
+        }
+        if (!approval.valid() || get(item.id)?.role !== role) return
+        close()
+        if (kind === 'voice') d.speaker = item.id
+        else {
+          if (d.cuts) {
+            delete d.cuts
+            d.seconds = '10'
+          }
+          d.visual = item.id
+          if (design) {
+            const voice = get(design.voice)
+            d.speaker = voice?.kind === 'voice' && voice.role === role ? voice.id : 'mute'
+            if (d.speaker !== 'mute' && voice.clipSeconds)
+              d.seconds = String(Math.ceil(voice.clipSeconds))
+          }
+        }
+        if (kind === 'video') {
+          d.reference = item.id
+          if (!get(d.speaker)) d.speaker = 'original'
+        }
+        draw()
+        toast('已保存到本机')
+      },
+      'primary',
+    ),
+  )
+}
+function wave(samples, rate, channels = 1, synthetic = false, tag) {
+  const buf = new ArrayBuffer(44),
+    v = new DataView(buf)
+  const str = (at, s) =>
+    [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)))
+  str(0, 'RIFF')
+  v.setUint32(4, 36 + samples.byteLength, true)
+  str(8, 'WAVEfmt ')
+  v.setUint32(16, 16, true)
+  v.setUint16(20, 3, true)
+  v.setUint16(22, channels, true)
+  v.setUint32(24, rate, true)
+  v.setUint32(28, rate * 4 * channels, true)
+  v.setUint16(32, 4 * channels, true)
+  v.setUint16(34, 32, true)
+  str(36, 'data')
+  v.setUint32(40, samples.byteLength, true)
+  const parts = [buf, samples]
+  if (synthetic) {
+    const data = new TextEncoder().encode((tag ?? provenance()) + '\0')
+    const header = new Uint8Array(20 + data.length + (data.length % 2))
+    const view = new DataView(header.buffer)
+    header.set(new TextEncoder().encode('LIST'))
+    view.setUint32(4, header.length - 8, true)
+    header.set(new TextEncoder().encode('INFOICMT'), 8)
+    view.setUint32(16, data.length, true)
+    header.set(data, 20)
+    parts.push(header)
+    v.setUint32(4, 36 + samples.byteLength + header.length, true)
+  }
+  return new File(parts, '录音-' + Date.now() + '.wav', { type: 'audio/wav' })
+}
+async function record() {
+  const context = new AudioContext(),
+    chunks = [],
+    info = el('p', 'tip', '请允许使用麦克风…')
+  show(
+    '录制声音',
+    el('p', '', draft().script || '请朗读口播文案。'),
+    info,
+  )
+  let stream, input, node, clock, samples = 0
+  const limit = Math.round(context.sampleRate * 60)
+  const task = captureScope(() => {
+    clearInterval(clock)
+    if (node) node.onaudioprocess = null
+    node?.disconnect()
+    input?.disconnect()
+    stopTracks(stream)
+    context.close().catch(() => {})
+    chunks.length = 0
+  })
+  try {
+    await context.resume()
+    if (!task.valid()) return task.finish()
+    const granted = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1 },
+    })
+    if (!task.valid()) {
+      stopTracks(granted)
+      return task.finish()
+    }
+    stream = granted
+    input = context.createMediaStreamSource(stream)
+    node = context.createScriptProcessor(2048, 1, 1)
+    const stop = button(
+      '停止并试听',
+      () => {
+        if (!task.valid()) return task.finish()
+        try {
+          if (!samples) throw Error('没有录到声音')
+          const data = new Float32Array(samples)
+          let offset = 0
+          for (const chunk of chunks) {
+            data.set(chunk, offset)
+            offset += chunk.length
+          }
+          add('voice', wave(data, context.sampleRate))
+        } finally {
+          task.finish()
+        }
+      },
+      'primary',
+    )
+    node.onaudioprocess = (e) => {
+      if (!task.valid()) return task.finish()
+      // The UI timer can lag. Stop on the actual 60-second sample boundary.
+      const chunk = e.inputBuffer.getChannelData(0).slice(0, limit - samples)
+      chunks.push(chunk)
+      samples += chunk.length
+      if (samples === limit) stop.click()
+    }
+    input.connect(node)
+    node.connect(context.destination)
+    body.append(stop)
+    clock = setInterval(() => {
+      if (!task.valid()) return task.finish()
+      const t = samples / context.sampleRate
+      info.textContent = '录音中 · ' + t.toFixed(1) + ' 秒 / 60 秒'
+    }, 150)
+  } catch {
+    if (task.valid()) {
+      add('voice')
+      error(Error('无法访问麦克风，请授权或选择录音文件。'))
+    } else task.finish()
+  }
+}
+function ipPage() {
+  const r = current()
+  $('roles').replaceChildren(
+    ...all('role').map((x) => {
+      const b = button(
+        x.name,
+        () => {
+          active = x.id
+          draw()
+          $('roles')
+            .querySelector('[aria-pressed=true]')
+            ?.scrollIntoView({ block: 'nearest', inline: 'center' })
+        },
+        '',
+      )
+      b.setAttribute('aria-pressed', x === r)
+      return b
+    }),
+  )
+  $('rename').hidden = !r
+  $('cover').querySelector('img')?.remove()
+  const face = assets('image')[0]
+  $('cover').querySelector('svg').style.display = face ? 'none' : ''
+  if (face) $('cover').prepend(media('image', src(face), r.name))
+  $('coverTitle').replaceChildren(
+    ...(r ? [r.name] : ['创建你的', el('br'), 'IP 角色']),
+  )
+  $('coverText').replaceChildren(
+    ...(r
+      ? [
+          '形象 ' +
+            assets('image').length +
+            ' · 声音 ' +
+            assets('voice').length +
+            ' · 视频 ' +
+            assets('video').length,
+        ]
+      : ['用照片、声音和视频', el('br'), '建立专属素材库']),
+  )
+  $('start').replaceChildren(r ? '去创作' : '创建 IP', icon('arrow'))
+  $('tiles').replaceChildren(
+    ...Object.entries(types).map(([kind, [title, verb]]) => {
+      const b = button(icon(kind), () => withRole(() => add(kind)), 'tile')
+      b.append(title, el('small', '', '导入 / ' + verb))
+      return b
+    }),
+  )
+  const library = records.filter((x) => x.role === active && types[x.kind] && !localToneRow(x))
+  $('library').replaceChildren()
+  if (library.length)
+    $('library').append(
+      el(
+        'div',
+        'card',
+        ...library.map((x) => {
+          const b = button(
+            x.kind === 'image' ? media(x.kind, src(x), x.name) : icon(x.kind),
+            () => details(x),
+            'entry ' + x.kind,
+          )
+          b.append(
+            el(
+              'span',
+              '',
+              x.name,
+              el(
+                'small',
+                '',
+                types[x.kind][0] +
+                  ' · ' +
+                  (x.blob.size / 1048576).toFixed(2) +
+                  ' MB',
+              ),
+            ),
+            icon('next'),
+          )
+          return b
+        }),
+      ),
+    )
+}
+
+const fields = [
+  'script',
+  'director',
+  'scene',
+  'camera',
+  'tone',
+  'light',
+  'props',
+  'place',
+  'font',
+  'outfit',
+  'motion',
+  'expression',
+  'orientation',
+  'seconds',
+  'speaker',
+  'reference',
+]
+function draft() {
+  if (!drafts.has(active))
+    drafts.set(active, {
+      script: '',
+      visual: undefined,
+      director: '',
+      scene: '',
+      camera: '',
+      tone: '',
+      light: '',
+      props: '',
+      font: 'white',
+      place: 'low',
+      outfit: '',
+      motion: '',
+      expression: '',
+      orientation: 'portrait',
+      seconds: '10',
+      speaker: '',
+      reference: '',
+    })
+  return drafts.get(active)
+}
+function select(id, items, value) {
+  const f = $(id)
+  f.replaceChildren(...items.map(([key, label]) => new Option(label, key)))
+  if (items.some(([k]) => k === value)) f.value = value
+  return f.value
+}
+// Undefined is a fresh draft. An explicit empty selection must survive redraws
+// and draft recovery so a removed clip never silently becomes another one.
+function reconcileMedia(d, list, voices) {
+  let notice = ''
+  if (d.visual === undefined && !d.cuts) d.visual = list[0]?.id
+  const visual = list.find((x) => x.id === d.visual)
+  if ((!visual && d.visual) || (d.cuts && visual?.kind !== 'video')) {
+    d.visual = ''
+    d.reference = ''
+    delete d.cuts
+    d.seconds = '10'
+    d.speaker = 'mute'
+    notice = '原画面不可用，已清除剪辑时间。请重新选择画面和声音。'
+  } else if (d.speaker && d.speaker !== 'mute' &&
+    !(d.speaker === 'original' && visual?.kind === 'video') &&
+    !voices.some((x) => x.id === d.speaker)) {
+    d.speaker = 'mute'
+    notice = '原音轨不可用，已切换为无声。请重新选择声音。'
+  }
+  return notice
+}
+function creation() {
+  const d = draft(),
+    images = assets('image'),
+    videos = assets('video'),
+    voices = assets('voice')
+  const list = videos.concat(images)
+  const freshMovie = d.visual === undefined && videos.length && !d.cuts
+  const notice = reconcileMedia(d, list, voices)
+  if (freshMovie) { d.speaker = 'original'; d.reference = d.visual }
+  if (notice) toast(notice)
+  select(
+    'rolePicker',
+    all('role').map((x) => [x.id, x.name]),
+    active,
+  )
+  $('rolePicker').hidden = !current()
+  $('rolePicker').parentElement.hidden = !current()
+  $('portraitList').replaceChildren(
+    ...list.map((x) => {
+      const b = button(
+        x.kind === 'image'
+          ? media(x.kind, src(x), x.name)
+          : '视频 ' + (videos.indexOf(x) + 1),
+        () => {
+          if (d.visual !== x.id) {
+            delete d.cuts
+            d.seconds = '10'
+          }
+          d.visual = x.id
+          if (x.kind === 'video') d.speaker = 'original'
+          d.reference = x.kind === 'video' ? x.id : ''
+          creation()
+        },
+        x.kind === 'image' ? 'pic' : 'video',
+      )
+      b.setAttribute('aria-label', x.name)
+      b.setAttribute('aria-pressed', d.visual === x.id)
+      return b
+    }),
+    button(current() ? '+ 形象' : '新建角色', () =>
+      withRole(() => add('image')),
+    ),
+    button('+ 视频', () => withRole(() => add('video'))),
+  )
+  const isMovie = get(d.visual)?.kind === 'video'
+  const originalFile = $('originalFile')
+  originalFile.replaceChildren()
+  if (isMovie) {
+    const source = get(d.visual)
+    originalFile.append(download(src(source), source.name, '保存原始视频和同期声 · 不应用剪辑'))
+  }
+  $('editMode').textContent = !d.visual
+    ? '请在角色页选择已授权的画面。'
+    : isMovie
+      ? d.speaker === 'original' ? '保留同期声和原片动作，修改文案只会改变字幕。'
+        : d.speaker === 'mute' ? '导出无声原片，保留画面中的口型和动作。'
+          : '已选替换音轨。画面仍按原片说话，口型与新声音可能不一致。'
+      : '静态图文 · 照片不会开口说话。'
+  $('generate').textContent = !d.visual ? '导出作品' : isMovie ? '导出原片剪辑' : '导出静态图文'
+  d.speaker = select(
+    'speaker',
+    [
+      ...(isMovie ? [['original', '使用原视频声音']] : []),
+      ...voices.map((x) => [x.id, x.name]),
+      ['mute', '无声 · 仅字幕'],
+    ],
+    d.speaker,
+  )
+  $('listen').replaceChildren(
+    button('+ 导入或录制口播', () => withRole(() => add('voice'))),
+  )
+  d.reference = select(
+    'reference',
+    [['', '选择参考视频（可选）'], ...videos.map((x) => [x.id, x.name])],
+    d.reference,
+  )
+  const v = get(d.reference),
+    clip = $('clip')
+  clip.replaceChildren()
+  if (v) {
+    const m = media('video', src(v))
+    clip.append(
+      m,
+      button('提取当前帧', () => frame(m, v)),
+      button(d.visual === v.id ? '已用作画面' : '用作画面', () => {
+        if (d.visual !== v.id) {
+          delete d.cuts
+          d.seconds = '10'
+        }
+        d.visual = v.id
+        creation()
+      }),
+    )
+  }
+  $('visualPreview')?.remove()
+  if (isMovie && d.visual !== d.reference) {
+    const m = media('video', src(get(d.visual)))
+    m.id = 'visualPreview'
+    $('portraitList').after(m)
+  }
+  fields.forEach((k) => ($(k).value = d[k]))
+  checkpoints(d)
+  $('count').textContent = d.script.length + ' / 2000'
+  $('renderRights').checked = false
+}
+for (const k of fields)
+  $(k).oninput = () => {
+    if (k === 'script') remember(draft())
+    draft()[k] = $(k).value
+    checkpoints(draft())
+    $('renderRights').checked = false
+
+    if (k === 'reference' || k === 'speaker') creation()
+  }
+$('rolePicker').onchange = () => {
+  if (active !== $('rolePicker').value) cancelSpeech?.()
+  active = $('rolePicker').value
+  draw()
+}
+function linkForm() {
+  const f = el('textarea')
+  f.placeholder = '粘贴抖音、小红书、TikTok、即梦等分享文案和链接'
+  f.rows = 5
+  f.maxLength = 4096
+  const out = el('div')
+  show(
+    '提取分享文案提示',
+    f,
+    el(
+      'p',
+      'tip',
+      '仅在本机读取链接域名和分享文字。不访问链接，不分析视频画面。可另行导入已获授权的原片。',
+    ),
+    button(
+      '提取文字提示',
+      () => {
+        out.replaceChildren()
+        body.querySelector('.error')?.remove()
+        const match = f.value.match(/https:\/\/[^\s，。！？、<>「」“”]+/i)
+        if (!match) throw Error('请输入 HTTPS 分享链接')
+        const u = new URL(match[0])
+        if (u.username || u.password) throw Error('链接格式无效')
+        const domain = u.hostname
+        const map = {
+          'douyin.com': '抖音',
+          'tiktok.com': 'TikTok',
+          'xiaohongshu.com': '小红书',
+          'xhslink.com': '小红书',
+          'jimeng.jianying.com': '即梦',
+          'bilibili.com': '哔哩哔哩',
+          'b23.tv': '哔哩哔哩',
+          'kuaishou.com': '快手',
+          'youtu.be': 'YouTube',
+          'youtube.com': 'YouTube',
+        }
+        const host = Object.keys(map).find(
+          (k) => domain === k || domain.endsWith('.' + k),
+        )
+        const code = host && (u.searchParams.get('v') ||
+          u.pathname.split('/').filter(Boolean).pop())
+        out.append(
+          el(
+            'p',
+            'tip',
+            (map[host] || domain) +
+              ' · ' +
+              (code ? '链接字段 ' + code.slice(0, 90) : '仅识别域名'),
+          ),
+        )
+        const words = f.value.replace(/https?:\/\/[^\s，。！？、<>「」“”]+/gi, '')
+        const tags = {
+          outfit: words.match(
+            /(?:白色?|黑色?|红色?|蓝色?|浅色|深色|米色|卡其色|休闲|商务|宽松|格纹|条纹|牛仔|棉质)*(?:衬衫|西装|连衣裙|长裙|短袖|卫衣|外套|风衣|毛衣|夹克|套装|T恤|汉服)/gi,
+          ),
+          motion: words.match(
+            /(?:轻轻|轻微|慢慢|自然|微微)?(?:转身|挥手|走动|抬手|点头|转头|比心|侧身|招手|走路|看向镜头|直视镜头)/g,
+          ),
+          expression: words.match(
+            /微笑|笑容|大笑|温柔|严肃|开心|惊讶|自信|亲切|自然放松|眨眼/g,
+          ),
+        }
+        for (const k in tags)
+          if (tags[k])
+            out.append(
+              el(
+                'p',
+                '',
+                { outfit: '服装', motion: '动作', expression: '表情' }[k] +
+                  ' · ' +
+                  [...new Set(tags[k])].join('、'),
+              ),
+            )
+        if (Object.values(tags).some(Boolean))
+          out.append(
+            button(
+              '采用识别到的提示',
+              () => {
+                for (const k in tags)
+                  if (tags[k]) draft()[k] = [...new Set(tags[k])].join('、')
+                close()
+                creation()
+              },
+              'primary',
+            ),
+          )
+        else
+          out.append(
+            el('p', 'meta', '文案中没有识别到风格词，可对照授权原片手动填写。'),
+          )
+        out.append(button('导入本机原片', () => withRole(() => add('video'))))
+      },
+      'primary',
+    ),
+    out,
+  )
+}
+async function shoot() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder)
+    throw Error('请使用 IP 中的拍摄或导入视频')
+  const d = draft(),
+    p = el(
+      'p',
+      '',
+      [...instructions.map((k) => d[k]), d.script].filter(Boolean).join('\n'),
+    ),
+    v = el('video')
+  v.muted = true
+  v.playsInline = true
+  const status = el('p', 'tip', '请求摄像头和麦克风权限…')
+  show('提词跟拍', el('div', 'viewfinder', v, p), status)
+  const chunks = []
+  let stream, rec, clock, stopping = false
+  const task = captureScope(() => {
+    clearInterval(clock)
+    if (rec) {
+      rec.ondataavailable = rec.onstop = rec.onerror = null
+      if (rec.state !== 'inactive') {
+        try { rec.stop() } catch {}
+      }
+    }
+    chunks.length = 0
+    stopTracks(stream)
+    v.srcObject = null
+  })
+  function failed() {
+    const visible = task.valid()
+    task.finish()
+    if (visible) error(Error('录制失败，请检查本机权限和空间'))
+  }
+  try {
+    const landscape = d.orientation === 'landscape'
+    const granted = await navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: {
+        facingMode: 'user',
+        width: { ideal: landscape ? 1920 : 1080 },
+        height: { ideal: landscape ? 1080 : 1920 },
+        frameRate: { ideal: 30 },
+      },
+    })
+    if (!task.valid()) {
+      stopTracks(granted)
+      return task.finish()
+    }
+    stream = granted
+    v.srcObject = stream
+    await v.play()
+    if (!task.valid()) return task.finish()
+    const options = { videoBitsPerSecond: 12000000, audioBitsPerSecond: 192000 }
+    if (MediaRecorder.isTypeSupported('video/mp4'))
+      options.mimeType = 'video/mp4'
+    rec = new MediaRecorder(stream, options)
+    rec.ondataavailable = (e) => {
+      if (task.valid() && e.data.size) chunks.push(e.data)
+    }
+    rec.onstop = () => {
+      if (!task.valid()) return task.finish()
+      if (!stopping || !chunks.length) return failed()
+      const mime = chunks[0]?.type || rec.mimeType
+      try {
+        const name = '跟拍-' + Date.now() + (mime.includes('mp4') ? '.mp4' : '.webm')
+        add('video', new File(chunks, name, { type: mime }))
+      } catch {
+        failed()
+      }
+    }
+    rec.onerror = failed
+    const settings = stream.getVideoTracks()[0].getSettings()
+    status.textContent =
+      '相机原片 ' +
+      v.videoWidth +
+      ' × ' +
+      v.videoHeight +
+      ' · ' +
+      (settings.frameRate || '未知') +
+      ' fps。提示可滚动，最长 60 秒。'
+    const b = button(
+      '开始拍摄',
+      () => {
+        if (!task.valid()) return task.finish()
+        if (stopping) return
+        if (rec.state === 'recording') {
+          clearInterval(clock)
+          stopping = true
+          b.hidden = true
+          try { rec.stop() } catch { failed() }
+          return
+        }
+        try { rec.start() } catch { return failed() }
+        if (!task.valid()) return task.finish()
+        const start = Date.now()
+        b.textContent = '结束拍摄'
+        clock = setInterval(() => {
+          if (!task.valid()) return task.finish()
+          const t = (Date.now() - start) / 1000
+          b.textContent = '结束拍摄 · ' + t.toFixed(1) + ' 秒'
+          if (t >= 60) b.click()
+        }, 150)
+      },
+      'primary',
+    )
+    body.append(b)
+  } catch {
+    const visible = task.valid()
+    task.finish()
+    if (visible) error(Error('无法跟拍，请检查权限，或导入本机原片。'))
+  }
+}
+async function generate() {
+  const previewFirst = typeof document !== 'undefined' && document.getElementById?.('previewFirst')?.checked === true
+  const original = draft(),
+    d = { ...original, cuts: original.cuts?.map((cut) => ({ ...cut })) },
+    visual = get(d.visual),
+    audio = d.speaker === 'mute' ? null : d.speaker === 'original' ? visual : get(d.speaker)
+  if (!visual || visual.role !== active || !['image', 'video'].includes(visual.kind))
+    throw Error('请先选择形象或视频')
+  if (d.speaker !== 'mute' && (!audio || audio.role !== active ||
+      audio.kind !== (d.speaker === 'original' ? 'video' : 'voice')))
+    throw Error('所选音轨不可用，请重新选择或明确选择无声。')
+  if (!d.script.trim() && !(d.font === 'off' && d.speaker === 'original' && get(d.visual)?.kind === 'video'))
+    throw Error('请填写文案，或选择原视频声音并关闭字幕。')
+  if (
+    (!d.cuts && !Number.isInteger(+d.seconds)) ||
+    +d.seconds < 1 ||
+    +d.seconds > 60
+  )
+    throw Error('时长应为 1 至 60 秒的整数')
+  if (!$('renderRights').checked) throw Error('请核对内容并确认授权')
+  const issue = voiceIssue(d, audio)
+  if (issue) throw Error(issue)
+  const progress = el('progress'),
+    status = el('p', 'tip', '准备本机编码器…'),
+    hint = el('p', 'meta', '请保持页面在前台。关闭此窗口将取消生成。')
+  if (audio) hint.textContent += ' 成片和无损 WAV 母带会一起保存在本机。'
+  const key = show(
+    '导出剪辑',
+    status,
+    progress,
+    hint,
+  )
+  const role = active, page = tab,
+    signal = new AbortController()
+  const reference = audio?.origin?.reference
+  const inputs = [visual]
+  if (audio && audio !== visual) inputs.push(audio)
+  if (reference) inputs.push(get(reference.id))
+  const approved = renderSnapshot(original)
+  const ownsEditor = () => key === token && !signal.signal.aborted && tab === page &&
+    active === role && drafts.get(role) === original
+  const approval = {
+    owner: current(),
+    inputs, reference, signal: signal.signal,
+    valid: () => ownsEditor() && $('renderRights').checked && renderSnapshot(original) === approved,
+  }
+  const verify = async () => {
+    await verifyApproval(approval)
+    if (!approval.valid()) staleData()
+  }
+  watchTone(reference, signal.signal, () => {
+    if (ownsEditor()) {
+      close()
+      toast('音色使用设置已变化，本次生成已停止。')
+    }
+  })
+  const fallbacks = new Map()
+  const leave = () => { if (key === token) close() }
+  window.addEventListener('pagehide', leave)
+  cleanup = () => {
+    window.removeEventListener('pagehide', leave)
+    signal.abort()
+    for (const url of fallbacks.values()) URL.revokeObjectURL(url)
+  }
+  try {
+    const { render } = await import('/artip/render.js')
+    if (key !== token) return
+    if (audio?.kind === 'voice') {
+      if (!audio.synthetic) await requireRecording(audio.blob)
+      else if (await voiceBinding(audio) !== audio.binding) staleData()
+      if (reference) {
+        const blob = get(reference.id)?.blob
+        await requireRecording(blob)
+        if (await recordingDigest(blob) !== reference.sha256) staleData()
+      }
+    }
+    await verify()
+    if (key !== token) return
+    const { blob: result, metrics, master } = await render({
+      wave,
+      visual,
+      audio,
+      seconds: +d.seconds,
+      portrait: d.orientation === 'portrait',
+      generated: !!d.ai || !!visual.design || !!audio?.synthetic,
+      script: d.script.trim(),
+      font: d.font,
+      place: d.place,
+      cuts: d.cuts,
+      signal: signal.signal,
+      update: (p) => {
+        progress.value = p
+        status.textContent = '本机合成 ' + Math.floor(p * 100) + '%'
+      },
+    })
+    if (key !== token) return
+    if (!approval.valid()) staleData()
+    const x = {
+      id: uid(),
+      role,
+      kind: 'job',
+      visual: visual.id,
+      metrics,
+      name: d.script.trim().slice(0, 40) || '原片剪辑',
+      script: d.script,
+      recipe: editSettings(d),
+      created: Date.now(),
+      blob: result,
+    }
+    if (!!master !== !!audio) throw Error('成片声音与母带不一致，未保存。')
+    if (master) {
+      status.textContent = '正在核对成片与无损母带…'
+      x.master = master
+      x.masterSeal = await masterBinding(x, approval.valid)
+      if ((d.ai || visual.design || audio.synthetic) && !(await markedVoice(master)))
+        throw Error('母带缺少生成合成标识，未保存。')
+      if (!approval.valid()) staleData()
+    }
+    if (previewFirst) {
+      await verify()
+      const url = URL.createObjectURL(result)
+      const clip = media('video', url)
+      clip.className = 'extract'
+      clip.controlsList?.add('nodownload', 'noremoteplayback')
+      $('sheetTitle').textContent = '成片试映'
+      status.textContent = '尚未保存。请回放核对画面、声音和字幕。'
+      hint.textContent = visual.kind === 'image' ? '静态图文，人物没有口型动作。'
+        : audio === visual ? '保留原片同期声。' : audio ? '替换声音不会改变原片口型。' : '本次导出无声。'
+      progress.remove()
+      const keep = await new Promise((resolve) => {
+        const savePreview = button('保存这版', () => resolve(true), 'primary')
+        savePreview.disabled = true
+        clip.onloadeddata = () => { savePreview.disabled = false }
+        clip.onerror = () => {
+          savePreview.disabled = true
+          status.textContent = '此设备无法播放试映，请返回检查。'
+        }
+        signal.signal.addEventListener('abort', () => resolve(false), { once: true })
+        body.replaceChildren(status, clip, hint, button('返回修改', close), savePreview)
+        clip.preload = 'auto'
+        clip.load()
+      })
+      clip.pause()
+      clip.removeAttribute('src')
+      URL.revokeObjectURL(url)
+      if (!keep || !ownsEditor()) return
+      body.replaceChildren(status, hint)
+      await verify()
+    }
+    status.textContent = '正在保存到本机…'
+    hint.textContent = '本次约需 ' + ((result.size + (master?.size || 0)) / 1048576).toFixed(2) +
+      ' MB，请保持窗口打开。完成后可在作品页查看。'
+    try {
+      await save(x, undefined, approval)
+    } catch (err) {
+      if (!ownsEditor()) return
+      if (err.name === 'StaleDataError') throw err
+      await verify()
+      if (key !== token) return
+      // The source may be withdrawn after the storage error, while waiting
+      // for the user's click, or while Android is choosing a destination.
+      const rescue = (label, file, name) => button(label, async () => {
+        if (key !== token) return
+        try {
+          await verify()
+          if (key !== token) return
+          if (!fallbacks.has(file)) fallbacks.set(file, URL.createObjectURL(file))
+          const link = download(fallbacks.get(file), name)
+          link.verifyExport = verify
+          if (reference) link.verifyPart = () => verifyToneUse(reference)
+          body.append(link)
+          try { link.click() } finally { link.remove() }
+        } catch (failure) {
+          if (key === token) throw failure
+        }
+      })
+      if (err.name === 'QuotaExceededError')
+        hint.textContent = '本机空间不足。请先保存下方文件，关闭后未保存的内容会丢失。'
+      body.append(rescue('立即下载未保存的作品', result, 'ArtIP.mp4'))
+      if (master) body.append(rescue('另存未保存的 WAV 母带', master, 'ArtIP.wav'))
+      throw err
+    }
+    // A completed commit survives dismissal. Its reload does not authorize
+    // changing the current page, selection or a draft edited in the meantime.
+    if (!approval.valid()) {
+      if (key === token) close()
+      return
+    }
+    $('filter').value = ''
+    close()
+    go('works')
+    toast(master ? '视频和 WAV 母带已保存在本机' : '视频已保存在本机')
+  } catch (err) {
+    if (ownsEditor()) {
+      status.textContent = '生成未完成'
+      progress.remove()
+      error(err)
+    }
+  }
+}
+// A reload can replace objects without changing the approved records.
+// A restore, even under the same key, assigns a new local generation.
+function renderSnapshot(d) {
+  const owner = current(), voice = get(d.speaker)
+  const reference = voice?.origin?.reference
+  return JSON.stringify([
+    active, tab, owner?.id, owner?.kind, owner?.name, owner?.created, owner?.restored,
+    recordMetadata(get(d.visual)), recordMetadata(voice),
+    reference && recordMetadata(get(reference.id)), editSettings(d),
+  ])
+}
+function voiceIssue(d, audio) {
+  if (!audio?.synthetic) return ''
+  if (audio.script !== d.script.trim())
+    return '文案和配音不一致。请在文案页重新生成配音，或另选音轨。'
+  const owner = current(), origin = audio.origin
+  if (!owner || !origin || !audio.binding || owner.id !== audio.role ||
+      owner.name !== origin.name || owner.created !== origin.created)
+    return '无法确认这段配音的角色和来源。请重新配音或另选音轨。'
+  if (origin.reference !== null) {
+    const source = get(origin.reference?.id)
+    if (source?.kind !== 'voice' || source.role !== owner.id || source.synthetic ||
+        source.created !== origin.reference.created ||
+        typeof origin.reference.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(origin.reference.sha256))
+      return '参考录音已移除、变更或缺少来源校验，请重新配音或另选音轨。'
+    return toneIssue(origin.reference, get(toneKey(origin.reference.sha256)))
+  }
+  return ''
+}
+function works() {
+  const roles = all('role'),
+    filter = select(
+      'filter',
+      [['', '全部角色'], ...roles.map((r) => [r.id, r.name])],
+      $('filter').value,
+    )
+  const names = new Map(roles.map((r) => [r.id, r.name]))
+  const roleName = (job) => names.get(job.role) || '原角色已移除'
+  const order = $('order').value
+  const jobs = all('job').filter((j) => !filter || j.role === filter)
+  sortDirection()
+  if (order === 'role')
+    jobs.sort(
+      (a, b) =>
+        (ascending ? 1 : -1) *
+          (roleName(a).localeCompare(roleName(b), 'zh-Hans') ||
+            a.visual.localeCompare(b.visual)) || b.created - a.created,
+    )
+  if (order === 'time' && ascending) jobs.reverse()
+  const root = $('jobs')
+  root.replaceChildren()
+  if (!jobs.length)
+    root.append(
+      el(
+        'div',
+        'empty',
+        icon('works'),
+        el('h2', '', '还没有作品'),
+        el('p', 'meta', '在本机生成的视频会显示在这里'),
+        button('去创作', () => go('create'), 'small dark'),
+      ),
+    )
+  for (const j of jobs) {
+    const line = el(
+      'div',
+      'line',
+      el('b', '', roleName(j)),
+      el('small', '', new Date(j.created).toLocaleString('zh-CN')),
+    )
+    const a = download(src(j), 'ArtIP-' + j.created + '.mp4', '下载')
+    a.className = 'accent'
+    root.append(
+      el(
+        'article',
+        'job',
+        line,
+        el('small', '', j.name),
+        media('job', src(j), j.name, j.visual || j.recipe?.visual),
+        ...(j.master ? [reviewButton(j)] : []),
+        el(
+          'div',
+          'line',
+          button('查看作品', () => details(j)),
+          ...(names.has(j.role) ? [button('改稿再做', () => reopen(j))] : []),
+          a,
+        ),
+      ),
+    )
+  }
+}
+function settings() {
+  const account = get('account')
+  const f = textField(account?.name || '', '本机昵称')
+  show(
+    '账号设置',
+    el('p', 'meta', '仅用于本机显示，不创建云端账号。'),
+    f,
+    button(
+      '保存昵称',
+      async () => {
+        if (!f.value.trim()) throw Error('请输入昵称')
+        await save({
+          id: 'account',
+          kind: 'account',
+          name: f.value.trim(),
+          created: Date.now(),
+        }, account)
+        close()
+        draw()
+      },
+      'primary',
+    ),
+    button(
+      '清空本机数据',
+      () => {
+        const confirmed = records
+        const films = localStorage.getItem('artip-film')
+        ask(
+          '清空 ArtIP 数据',
+          '此浏览器中的全部角色、素材、作品和设置将被删除，音色停用记录也会清除。请先导出备份。',
+          async () => {
+            await deleteSnapshot(confirmed)
+            if (films === localStorage.getItem('artip-film'))
+              localStorage.removeItem('artip-film')
+
+            drafts.clear()
+            active = null
+            await load()
+            close()
+            location.reload()
+          },
+        )
+      },
+      'danger',
+    ),
+  )
+}
+
+const backupHeaderLimit = 16 * 1024 * 1024
+async function prepareBackup() {
+  const key = show('本机备份与恢复', el('p', 'tip', '正在核对本机资料与母带…'))
+  const valid = () => token === key
+  const read = async () => retainedRecords(await tx('readonly', (s) => s.getAll()))
+  try {
+    // Another window may have committed a save or deletion since load().
+    const snapshot = await read()
+    for (const x of snapshot) {
+      if (!valid()) return
+      if (x.master || x.masterSeal) await verifyPair(x, valid)
+    }
+    const latest = await read()
+    if (!valid()) return
+    if (latest.length !== snapshot.length ||
+        latest.some((x, i) => recordMetadata(x) !== recordMetadata(snapshot[i]))) staleData()
+    backup(snapshot)
+  } catch (err) {
+    if (valid()) body.replaceChildren(el('p', 'error', err.message),
+      el('p', 'tip', '无法完整备份。请保留已有的备份和原件。'),
+      picker('从备份恢复', '.artip', false, restore))
+  }
+}
+function backup(snapshot = records) {
+  // Only this installation can change its decisions. A media backup neither
+  // exports the local ledger nor grants access when imported.
+  snapshot = snapshot.filter(x => !localToneRow(x))
+  // Version 02 adds a second payload only to jobs with a lossless mix.
+  // Version 01 archives stay readable and unchanged for older libraries.
+  const paired = snapshot.some((x) => !!x.master)
+  const items = snapshot.map(({ blob, master, ...item }) => ({
+    ...(master ? { masterSize: master.size } : {}),
+    ...item,
+    size: blob?.size || 0,
+    mime: blob?.type || '',
+  }))
+  const json = new TextEncoder().encode(JSON.stringify(items))
+  const recover = picker('从备份恢复', '.artip', false, restore)
+  if (20 + json.length > backupHeaderLimit) {
+    show('本机备份与恢复',
+      el('p', 'tip', '备份目录超过 16 MB，无法完整导出。请先分别保存重要作品和素材。'),
+      recover)
+    return
+  }
+  const archive = new Blob(
+    [
+      paired ? 'ArtIP02:' : 'ArtIP01:',
+      String(json.length).padStart(12, '0'),
+      json,
+      ...snapshot.flatMap((x) => [x.blob, x.master].filter(Boolean)),
+    ],
+    { type: 'application/octet-stream' },
+  )
+  const url = URL.createObjectURL(archive)
+  show(
+    '本机备份与恢复',
+    el(
+      'p',
+      'tip',
+      '备份包含角色、原始素材、成片、已保存草稿和昵称。' +
+        (paired ? '含 WAV 母带的备份需要支持母带的版本恢复。' : '') +
+        '未保存的编辑和本机音色使用设置不会导出。换设备或清空全部数据后，停用设置不再生效。文件未加密，请妥善保管。恢复会跳过已有记录，已有角色的草稿不会合并。',
+    ),
+    download(
+      url,
+      'ArtIP-' + Date.now() + '.artip',
+      '导出全部 · ' + (archive.size / 1048576).toFixed(2) + ' MB',
+    ),
+    recover,
+  )
+  cleanup = () => URL.revokeObjectURL(url)
+}
+// Check both copies before a merge skips a local key. A backup can omit a
+// deleted recording. Its detached voice stays playable but cannot be reused.
+async function restoredReferences(incoming, invalid, valid) {
+  const checked = new Map()
+  if (!incoming.some((x) => x.kind === 'voice' || x.master)) return checked
+  const imported = new Map(incoming.map((x) => [x.id, x]))
+  const rows = await tx('readonly', (s) => s.getAll())
+  const local = new Map(rows.map((x) => [x.id, x]))
+  const digests = new Map()
+  const check = async (voice) => {
+    const ref = voice.origin?.reference
+    if (!ref?.sha256) return
+    const stored = local.get(ref.id)
+    checked.set(ref.id, recordMetadata(stored))
+    for (const source of [imported.get(ref.id), stored]) {
+      if (!source) continue
+      if (!isRecording(source, voice.role, ref)) invalid()
+      if (!digests.has(source)) digests.set(source, await recordingDigest(source.blob))
+      if (digests.get(source) !== ref.sha256) invalid()
+    }
+  }
+  for (const x of incoming) {
+    if (!valid()) staleData()
+    if (x.origin?.reference) await check(x)
+    if (x.master) {
+      const prior = local.get(x.id)
+      // Even an absent key is part of the checked snapshot. A different
+      // concurrent insert must not cause a verified archive to be skipped.
+      checked.set(x.id, recordMetadata(prior))
+      if (!prior) continue
+      if (prior.masterSeal !== x.masterSeal || !prior.master) invalid()
+      await verifyPair(prior, valid)
+    }
+  }
+  // Adding a recording can also reconnect an existing detached voice.
+  for (const x of rows) {
+    const ref = x.origin?.reference
+    if (ref?.sha256 && imported.has(ref.id) && !local.has(ref.id)) {
+      await check(x)
+      checked.set(x.id, recordMetadata(x))
+    }
+  }
+  return checked
+}
+async function restore(file) {
+  const key = token
+  const invalid = () => {
+    throw Error('备份无效或不完整，未导入。')
+  }
+  const header = await file.slice(0, 20).text()
+  if (!/^ArtIP0[12]:\d{12}$/.test(header)) invalid()
+  const paired = header.startsWith('ArtIP02:')
+  let pairs = 0
+  let offset = 20 + Number(header.slice(8))
+  if (offset > file.size || offset > backupHeaderLimit) invalid()
+  const items = JSON.parse(await file.slice(20, offset).text())
+  if (!Array.isArray(items)) invalid()
+  const ids = new Map(),
+    pending = []
+  for (const row of items) {
+    const { id, name, role, kind, size, mime, created, script, visual } = row
+    if (
+      typeof id !== 'string' ||
+      ids.has(id) ||
+      typeof name !== 'string' ||
+      !name ||
+      !Number.isSafeInteger(created) ||
+      typeof mime !== 'string' ||
+      !Number.isSafeInteger(size) ||
+      size < 0
+    )
+      invalid()
+    if (kind === 'account' ? id !== 'account' : !/^[a-f0-9-]{36}$/.test(id))
+      invalid()
+    if (!['role', 'account', 'voice', 'image', 'video', 'job'].includes(kind))
+      invalid()
+    const withMaster = row.masterSize !== undefined || row.masterSeal !== undefined
+    if (size > file.size - offset || row.master !== undefined) invalid()
+    if (withMaster && (!paired || kind !== 'job' ||
+        !Number.isSafeInteger(row.masterSize) || row.masterSize < 44 ||
+        row.masterSize > file.size - offset - size ||
+        typeof row.masterSeal !== 'string' || !/^[0-9a-f]{64}$/.test(row.masterSeal))) invalid()
+    // Never reuse a local record generation supplied by a backup.
+    const item = { id, kind, name, created, restored: uid() }
+    if (['role', 'account'].includes(kind)) {
+      if (size) invalid()
+      if (kind === 'role' && Array.isArray(row.notes))
+        item.notes = row.notes
+          .slice(0, 30)
+          .filter(
+            (x) =>
+              typeof x?.recipe?.script === 'string' &&
+              x.recipe.script.length <= 2000 &&
+              Number.isSafeInteger(x.created),
+          )
+          .map((x) => ({
+            id: uid(),
+            created: x.created,
+            recipe: editSettings(x.recipe),
+          }))
+    } else {
+      if (
+        !size ||
+        !new RegExp(
+          '^' +
+            { voice: 'audio', image: 'image', video: 'video', job: 'video' }[
+              kind
+            ] +
+            '/[a-zA-Z0-9.+-]+(?:;[^<>]*)?$',
+        ).test(mime) ||
+        mime.includes('svg')
+      )
+        invalid()
+      if (kind === 'job') {
+        if (typeof script !== 'string' || typeof visual !== 'string') invalid()
+        Object.assign(item, {
+          script,
+          visual,
+          recipe: row.recipe ? editSettings(row.recipe) : undefined,
+          metrics: typeof row.metrics === 'string' ? row.metrics : '',
+        })
+      }
+      item.role = role
+      if (kind === 'image' && row.design === true) item.design = true
+      if (['image', 'voice'].includes(kind) && typeof row.originalId === 'string' && row.originalId.length <= 64)
+        item.originalId = row.originalId
+      if (kind === 'voice' && Number.isFinite(row.clipSeconds) && row.clipSeconds > 0 && row.clipSeconds <= 60)
+        item.clipSeconds = row.clipSeconds
+      item.blob = file.slice(offset, offset + size, mime)
+      if (kind === 'voice') {
+        if (row.synthetic !== undefined && typeof row.synthetic !== 'boolean') invalid()
+        const marked = await markedVoice(item.blob)
+        if (key !== token) return
+        if (row.synthetic === true) {
+          if (typeof script !== 'string' || !script.trim() || script.length > 240) invalid()
+          item.synthetic = true
+          item.script = script
+          // Old backups retain the synthetic flag and remain playable. Do not
+          // guess whether they used a default voice or a personal recording.
+          if (row.origin !== undefined || row.binding !== undefined) {
+            const origin = row.origin, ref = origin?.reference
+            if (!marked || size > 24 * 1024 * 1024 || typeof origin?.name !== 'string' ||
+                !Number.isSafeInteger(origin.created) || (ref !== null &&
+                (typeof ref?.id !== 'string' || !Number.isSafeInteger(ref.created) ||
+                 (ref.sha256 !== undefined && (typeof ref.sha256 !== 'string' ||
+                   !/^[a-f0-9]{64}$/.test(ref.sha256)))))) invalid()
+            if (ref && ref.policyVersion !== undefined &&
+                (!ref.sha256 || !toneVersion(ref.policyVersion))) invalid()
+            item.origin = origin
+            item.binding = await voiceBinding(item)
+            if (item.binding !== row.binding) invalid()
+          }
+        } else if (marked || script !== undefined || row.origin !== undefined ||
+                   row.binding !== undefined) invalid()
+      }
+      offset += size
+      if (withMaster) {
+        item.master = file.slice(offset, offset + row.masterSize, 'audio/wav')
+        item.masterSeal = row.masterSeal
+        try {
+          await verifyPair(item, () => key === token)
+        } catch {
+          if (key !== token) return
+          invalid()
+        }
+        offset += row.masterSize
+        pairs++
+      }
+    }
+    ids.set(id, kind)
+    pending.push(item)
+  }
+  if (offset !== file.size || paired !== (pairs > 0)) invalid()
+  for (const x of pending) {
+    if (['role', 'account'].includes(x.kind) || ids.get(x.role) === 'role') continue
+    // A legacy finished work may have lost its role. Preserve the original
+    // ID for download and backup, but never bind it to a different kind.
+    if (x.kind !== 'job' || typeof x.role !== 'string' ||
+        !/^[a-f0-9-]{36}$/.test(x.role) || ids.has(x.role)) invalid()
+  }
+  if (key !== token) return
+  // Hidden presets still occupy keys in upgraded databases. Skip their
+  // media even on fresh installs and never overwrite a local record.
+  const incoming = retainedRecords(pending)
+  const checked = await restoredReferences(incoming, invalid, () => key === token)
+  if (key !== token) return
+  const added = await tx('readwrite', (s) => s.getAll(), (s, rows) => {
+    if (key !== token) return 0
+    const stored = new Map(rows.map((x) => [x.id, x]))
+    for (const [id, metadata] of checked)
+      if (recordMetadata(stored.get(id)) !== metadata) staleData()
+    for (const x of rows) {
+      // A detached voice may have arrived while we were hashing its source.
+      const ref = x.origin?.reference
+      if (ref?.sha256 && ids.get(ref.id) === 'voice' && !stored.has(ref.id) &&
+          !checked.has(x.id)) staleData()
+      if (x.kind === 'job' && ids.has(x.role) && ids.get(x.role) !== 'role') invalid()
+    }
+    let count = 0
+    for (const x of incoming) {
+      if (x.kind === 'job' && stored.has(x.role) && stored.get(x.role).kind !== 'role') invalid()
+      const prior = stored.get(x.id)
+      if (prior) {
+        if (prior.kind !== x.kind || prior.role !== x.role ||
+            (x.master && prior.masterSeal !== x.masterSeal)) invalid()
+        continue
+      }
+      s.add(x)
+      count++
+    }
+    return count
+  })
+  await load()
+  if (key !== token) return
+  close()
+  draw()
+  toast('已恢复 ' + added + ' 条记录，跳过 ' + (items.length - added) + ' 条已有或已撤下的记录')
+}
+
+// Select an original once. The video and its derived assets commit as a single transaction.
+function pickMovie() {
+  const choose = el(
+    'div',
+    'split',
+    picker('导入原片', 'video/*', false, (f) => movieForm(f)),
+    picker('拍摄视频', 'video/*', true, (f) => movieForm(f)),
+  )
+  show(
+    '用视频创建或复用 IP',
+    choose,
+    el(
+      'p',
+      'tip',
+      '使用本人或获授权的视频。自动选取清晰帧并提取 WAV 原声，可手动调整。全部在本机处理。',
+    ),
+  )
+  for (const x of all('video').filter((v) => get(v.role)?.kind === 'role'))
+    body.append(
+      button(
+        get(x.role).name + ' · ' + x.name,
+        () => movieForm(x.blob, x),
+        'entry',
+      ),
+    )
+}
+// Only sample a small central region for exposure and edges. Keep the full
+// selected frame untouched. Sharpness alone cannot establish who is speaking.
+function frameQuality(pixels, width, height) {
+  const gray = new Float32Array(width * height)
+  let sum = 0, edge = 0, clipped = 0
+  for (let i = 0; i < gray.length; i++) {
+    const y = (pixels[i * 4] * 3 + pixels[i * 4 + 1] * 6 + pixels[i * 4 + 2]) / 10
+    gray[i] = y
+    sum += y
+    if (y < 15 || y > 240) clipped++
+    if (i >= width && i % width) edge += Math.min(80, Math.abs(2 * y - gray[i - 1] - gray[i - width]))
+  }
+  return (edge / gray.length) * (1 - clipped / gray.length) - Math.abs(sum / gray.length - 124) / 64
+}
+async function sampleOriginal(player, signal, choices) {
+  const canvas = el('canvas')
+  canvas.width = canvas.height = 96
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  const size = Math.min(player.videoWidth, player.videoHeight) * .56
+  const frames = []
+  let best = -Infinity, at = 0
+  const seek = time => new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timeout)
+      player.removeEventListener('seeked', ready)
+      signal.removeEventListener('abort', cancel)
+    }
+    const ready = () => { done(); resolve() }
+    const cancel = () => { done(); reject(Error('自动选帧中止')) }
+    const timeout = setTimeout(cancel, 3500)
+    if (signal.aborted) return cancel()
+    if (!player.seeking && Math.abs(player.currentTime - time) < .001) return ready()
+    player.addEventListener('seeked', ready)
+    signal.addEventListener('abort', cancel)
+    try { player.currentTime = time } catch { cancel() }
+  })
+  for (const fraction of [.08, .22, .36, .5, .64, .78, .92]) {
+    await seek(player.duration * fraction)
+    signal.throwIfAborted()
+    ctx.drawImage(player, (player.videoWidth - size) / 2, (player.videoHeight - size) * .4,
+      size, size, 0, 0, 96, 96)
+    const score = frameQuality(ctx.getImageData(0, 0, 96, 96).data, 96, 96)
+    const thumb = el('canvas')
+    thumb.width = Math.round(160 * Math.min(3, player.videoWidth / player.videoHeight))
+    thumb.height = 160
+    thumb.getContext('2d').drawImage(player, 0, 0, thumb.width, 160)
+    frames.push({ thumb, time: player.currentTime, score })
+    if (score > best) { best = score; at = player.currentTime }
+  }
+  await seek(at)
+  signal.throwIfAborted()
+  for (const { thumb, time } of frames.sort((a, b) => b.score - a.score).slice(0, 3)) {
+    const pick = button(time.toFixed(2) + ' 秒', () => {
+      player.pause()
+      player.currentTime = time
+    })
+    pick.prepend(thumb)
+    choices.append(pick)
+  }
+  return at
+}
+// Relative spectral energy at log-spaced frequencies, held only for preview.
+// This describes the mixed source audio, never a speaker ID or a speech model.
+async function originalSpectrum(blob) {
+  const raw = await blob.slice(0, 44 + 48000 * 4 * 2 * 12).arrayBuffer()
+  const header = new DataView(raw)
+  const rate = header.getUint32(24, true), channels = header.getUint16(22, true)
+  if (!channels || rate < 8000 || header.getUint16(20, true) !== 3) return []
+  const samples = new Float32Array(raw, 44)
+  const n = Math.round(rate * .03), step = Math.max(n, Math.floor(samples.length / channels / 60))
+  const levels = Array.from({ length: 16 }, (_, k) => {
+    const c = 2 * Math.cos(2 * Math.PI * 100 * 2 ** (k / 3) / rate)
+    let power = 0
+    for (let i = 0; (i + n) * channels <= samples.length; i += step) {
+      let a = 0, b = 0
+      for (let j = 0; j < n; j++) {
+        const x = samples[(i + j) * channels] * (.5 - .5 * Math.cos(2 * Math.PI * j / (n - 1)))
+        const v = x + c * a - b
+        b = a
+        a = v
+      }
+      power += a * a + b * b - c * a * b
+    }
+    return Math.log1p(Math.max(0, power))
+  })
+  const peak = Math.max(...levels)
+  return peak > 1e-6 ? levels.map(x => x / peak) : []
+}
+// Rank 100 ms blocks of the original mix. Never identify a speaker from energy.
+async function referenceWindow(blob) {
+  const raw = await blob.arrayBuffer()
+  const header = new DataView(raw)
+  const rate = header.getUint32(24, true), channels = header.getUint16(22, true)
+  if (!channels || rate < 8000 || header.getUint16(20, true) !== 3) return
+  const pcm = new Float32Array(raw, 44)
+  const index = t => Math.round(t * rate / 10) * channels
+  const blocks = []
+  for (let t = 0; index(t + 1) <= pcm.length; t++) {
+    let sum = 0, clips = 0
+    const from = index(t), end = index(t + 1)
+    for (let i = from; i < end; i++) {
+      sum += pcm[i] ** 2
+      if (Math.abs(pcm[i]) >= .995) clips++
+    }
+    blocks.push({ rms: Math.sqrt(sum / (end - from)), clipped: clips > (end - from) * .001 })
+  }
+  const peak = Math.max(0, ...blocks.map(x => x.rms))
+  const threshold = Math.max(.006, Math.min(.03, peak * .08))
+  const active = i => blocks[i]?.rms >= threshold
+  let best, score = -Infinity
+  for (let a = 0; a + 40 <= blocks.length; a++) {
+    let voiced = 0, clipped = 0
+    for (let b = a; b < Math.min(a + 120, blocks.length); b++) {
+      voiced += Number(active(b))
+      clipped += Number(blocks[b].clipped)
+      const n = b - a + 1
+      if (n < 40 || voiced < .45 * n || clipped > .08 * n) continue
+      const quality = voiced - .44 * n - 6 * clipped -
+        14 * (Number(active(a)) + Number(active(b))) -
+        5 * (Number(active(a - 1)) + Number(active(b + 1)))
+      if (quality > score) {
+        score = quality
+        best = { begin: a / 10, len: n / 10 }
+      }
+    }
+  }
+  return best
+}
+function movieForm(file, item) {
+  if (!file.size || !file.type.startsWith('video/'))
+    throw Error('请选择可播放的视频')
+  const from = active, page = tab
+  const selected = item ? get(item.role) : current()
+  if (item && (item.kind !== 'video' || item.blob !== file || selected?.kind !== 'role')) staleData()
+  const role = selected && { ...selected }
+  if (item) item = { ...item }
+  const name = textField(role?.name || '', '给角色起个名字')
+  const url = URL.createObjectURL(file),
+    m = media('video', url)
+  m.className = 'extract'
+  m.preload = 'auto'
+  const [photo, sound] = [true, true].map(() =>
+    Object.assign(el('input'), { type: 'checkbox', checked: true }),
+  )
+  const start = Object.assign(el('input'), {
+    type: 'number',
+    step: '0.1',
+    min: '0',
+    value: '0',
+  })
+  const seconds = Object.assign(el('input'), {
+    type: 'number',
+    step: '0.1',
+    min: '0.1',
+    max: '60',
+    value: '10',
+  })
+  const saveAs = el('select')
+  if (role) saveAs.add(new Option('保存到「' + role.name + '」', role.id))
+  if (!item) saveAs.add(new Option('新建角色', ''))
+  const sync = () => {
+    name.hidden = !!saveAs.value
+  }
+  saveAs.onchange = sync
+  sync()
+  const listen = el('div')
+  const choices = el('div', 'frameChoices')
+  const audition = button('试听所选范围', () => previewRange())
+  audition.disabled = true
+  const note = el('small', '', '播放并暂停在合适的画面，或拖动进度条选帧。')
+  const opts = el(
+    'div',
+    'choice',
+    el('label', '', photo, '当前帧保存为形象'),
+    el('label', '', sound, '提取原声为 WAV'),
+    el('small', '', '保留原声道和背景声，不分离人声。'),
+  )
+  const range = el(
+    'div',
+    'split',
+    el('label', '', '起点（秒）', start),
+    el('label', '', '音频时长（秒）', seconds),
+  )
+  sound.onchange = () => {
+    range.hidden = !sound.checked
+    if (!sound.checked) { revision++; resetSound() }
+  }
+  const status = el('p', 'meta')
+  const submit = button(
+    '保存并改稿',
+    async () => {
+      if (scanning) throw Error('正在提取素材，请稍候。')
+      if (!m.videoWidth || m.readyState < 2 || m.seeking)
+        throw Error('请先播放原片并等待画面加载')
+      m.pause()
+      const now = Date.now()
+      const isNew = !saveAs.value,
+        owner = isNew
+          ? { id: uid(), name: name.value.trim(), kind: 'role', created: now }
+          : role
+      if ((item && isNew) || !owner || (!isNew && saveAs.value !== owner.id)) staleData()
+      if (
+        isNew &&
+        (!owner.name || all('role').some((x) => x.name === owner.name))
+      )
+        throw Error('请填写未使用的角色名称')
+      const video = item || {
+        kind: 'video',
+        id: uid(),
+        role: owner.id,
+        name: file.name,
+        blob: file,
+        created: now,
+      }
+      const batch = [...(isNew ? [owner] : []), ...(item ? [] : [video])]
+      const useAudio = sound.checked,
+        useImage = photo.checked
+      const begin = +start.value,
+        len = +seconds.value
+      const previous = drafts.get(owner.id), snapshot = JSON.stringify(previous)
+      const valid = () => key === token && !controller.signal.aborted && tab === page &&
+        (active === from || (isNew && !from && active === owner.id)) &&
+        saveAs.value === (isNew ? '' : owner.id) && (!isNew || name.value.trim() === owner.name) &&
+        photo.checked === useImage && sound.checked === useAudio &&
+        (!useAudio || (+start.value === begin && +seconds.value === len)) &&
+        drafts.get(owner.id) === previous && JSON.stringify(previous) === snapshot
+      if (!valid()) staleData()
+      if (
+        useAudio &&
+        (!start.value ||
+          !seconds.value ||
+          !Number.isFinite(begin + len) ||
+          begin < 0 ||
+          len < 0.1 ||
+          len > 60 ||
+          begin + len > m.duration + 0.002)
+      )
+        throw Error('音频范围需在原片内，单次最多 60 秒')
+      status.textContent = '正在本机提取，关闭窗口可取消…'
+      const append = (kind, name, blob) =>
+        batch.push({
+          id: uid(),
+          role: owner.id,
+          originalId: video.id,
+          ...(kind === 'voice' ? { clipSeconds: len } : {}),
+          kind,
+          name,
+          blob,
+          created: now + batch.length,
+        })
+      try {
+        if (useImage)
+          append(
+            'image',
+            '形象-' + m.currentTime.toFixed(2) + '秒-' + now + '.png',
+            autoImage?.time === m.currentTime ? autoImage.blob : await captureFrame(m, file),
+          )
+        if (useAudio) {
+          const { extractWave } = await import('/artip/render.js')
+          controller.signal.throwIfAborted()
+          const blob = autoAudio && autoAudio.begin === begin && autoAudio.len === len ? autoAudio.blob : await extractWave(
+            file,
+            begin,
+            len,
+            controller.signal,
+            wave,
+          )
+          append('voice', '原声-' + begin + '秒-' + now + '.wav', blob)
+        }
+        if (!valid()) staleData()
+        if (item) await verifyVideoSource(item, valid)
+        // A restore assigns a fresh generation even under the same key.
+        // Check it again while the transaction excludes concurrent writers.
+        await tx('readwrite', (s) => s.getAll(), (s, rows) => {
+          if (isNew) {
+            if (!valid() || retainedRecords(rows).some((x) =>
+              x.kind === 'role' && x.name === owner.name)) staleData()
+          } else checkApproval(rows, { owner, inputs: item ? [item] : [], valid })
+          for (const row of batch) s.add(row)
+        }, controller.signal)
+        await load()
+        if (key !== token) return
+        checkApproval(records, { owner, inputs: [video], valid })
+        const originalDuration = m.duration
+        active = owner.id
+        const d = draft()
+        d.visual = video.id
+        d.reference = video.id
+        d.speaker = 'original'
+        delete d.cuts
+        if (originalDuration < 10 && originalDuration >= 1)
+          d.seconds = String(Math.floor(originalDuration))
+        else d.seconds = '10'
+        d.orientation = m.videoWidth > m.videoHeight ? 'landscape' : 'portrait'
+        close()
+        go('create')
+        $('script').scrollIntoView({ block: 'center' })
+        toast('已选原片。可改字幕、重录口播或导入 SRT 剪辑')
+      } catch (err) {
+        if (key === token && !controller.signal.aborted) throw err
+      } finally {
+        status.textContent = ''
+      }
+    },
+    'primary',
+  )
+  const controller = new AbortController()
+  const key = show(
+    '提取角色素材',
+    saveAs,
+    name,
+    m,
+    note,
+    choices,
+    opts,
+    range,
+    audition,
+    listen,
+    el('small', '', '自动选帧按清晰度和曝光排序，不识别身份。多人或混合声源请核对当前帧和试听，原声包含环境音。'),
+    status,
+    submit,
+    el(
+      'small',
+      '',
+      '原片完整保留。取消两项提取即可直接改稿，成片时长可在创作页调整。',
+    ),
+  )
+  let autoAudio, audioURL, autoImage, scanning = false
+  m.onseeked = () => {
+    if (!scanning && m.videoWidth)
+      note.textContent = '当前画面 ' + m.currentTime.toFixed(2) + ' 秒。保存时以当前画面为准。'
+  }
+  const resetSound = () => {
+    autoAudio = null
+    for (const a of listen.querySelectorAll?.('audio') ?? []) {
+      a.pause()
+      a.removeAttribute?.('src')
+      a.load?.()
+    }
+    if (audioURL) URL.revokeObjectURL(audioURL)
+    audioURL = null
+    listen.replaceChildren?.()
+  }
+  let revision = 0
+  start.oninput = seconds.oninput = () => { revision++; resetSound() }
+  const previewRange = async (automatic = false) => {
+    const id = ++revision, signal = controller.signal
+    resetSound()
+    body.querySelector('.error')?.remove()
+    let begin = +start.value, len = +seconds.value
+    if (!start.value || !seconds.value || !Number.isFinite(begin + len) ||
+        begin < 0 || len < .1 || len > 60 || begin + len > m.duration + .002)
+      throw Error('请检查原声起点和时长')
+    const { extractWave } = await import('/artip/render.js')
+    const decode = (at, span) => extractWave(file, at, span, signal, wave)
+    let hint = ''
+    if (automatic && m.duration >= 4) {
+      const span = Math.min(45, Math.floor(m.duration * 10) / 10)
+      let selected
+      try {
+        selected = await referenceWindow(await decode(0, span))
+      } catch (e) {
+        signal.throwIfAborted()
+        if (span <= len) throw e
+      }
+      if (id !== revision || key !== token) return
+      if (selected) {
+        begin = selected.begin
+        len = selected.len
+        start.value = String(begin)
+        seconds.value = String(len)
+        hint = '按音量和停顿推荐，请核对说话人和句尾。'
+      } else {
+        hint = '未找到稳定片段，已保留开头，请试听后调整。'
+      }
+    }
+    const blob = await decode(begin, len)
+    const levels = await originalSpectrum(blob)
+    if (key !== token || signal.aborted || id !== revision) return
+    autoAudio = { blob, begin, len }
+    audioURL = URL.createObjectURL(blob)
+    listen.replaceChildren(el('small', '', hint + '原声试听 · ' + begin + ' 秒起 · ' + len + ' 秒' +
+      (levels.length ? ' · 低频到高频 ' + levels.map(v => '▁▂▃▄▅▆▇█'[Math.round(v * 7)]).join('') : ' · 未检测到明显声音')),
+      media('voice', audioURL))
+  }
+  const sampling = new AbortController()
+  const stopSampling = () => sampling.abort()
+  controller.signal.addEventListener('abort', stopSampling, { once: true })
+  m.onloadeddata = async () => {
+    m.onloadeddata = null
+    if (key !== token || !Number.isFinite(m.duration) || m.duration < .1) return
+    const signal = sampling.signal
+    scanning = true
+    submit.disabled = true
+    m.controls = false
+    note.textContent = '正在本机比较 7 帧并提取原声…'
+    audition.disabled = true
+    const audio = () => sound.checked && previewRange(true)
+    const image = async () => {
+      if (!photo.checked) return
+      const time = await sampleOriginal(m, signal, choices)
+      signal.throwIfAborted()
+      const blob = await captureFrame(m, file)
+      if (!signal.aborted && key === token) autoImage = { time, blob }
+    }
+    const [frameResult, soundResult] = await Promise.allSettled([image(), audio()])
+    if (signal.aborted || key !== token) return
+    scanning = false
+    audition.disabled = false
+    submit.disabled = false
+    m.controls = true
+    if (soundResult.status === 'rejected') {
+      sound.checked = false
+      sound.onchange()
+      const reason = soundResult.reason?.message
+      listen.replaceChildren(el('p', 'tip', '本次未能提取原声' +
+        (reason ? '：' + reason : '') + '。原片仍保留，可调整范围后重新勾选。'))
+    }
+    note.textContent = frameResult.status === 'fulfilled' && autoImage
+      ? '已选 ' + autoImage.time.toFixed(2) + ' 秒清晰帧。可拖动改选，保存时以当前画面为准。'
+      : frameResult.status === 'rejected'
+        ? '自动选帧未完成：' + (frameResult.reason?.message || '未知原因') + '。请播放并暂停在需要的画面。'
+        : '请播放并暂停在需要的画面。'
+  }
+  const leave = () => { if (key === token) close() }
+  window.addEventListener('pagehide', leave)
+  cleanup = () => {
+    window.removeEventListener('pagehide', leave)
+    resetSound()
+    autoImage = null
+    controller.abort()
+    URL.revokeObjectURL(url)
+  }
+  m.onloadedmetadata = () => {
+    if (Number.isFinite(m.duration)) {
+      seconds.value = String(Math.min(12, Math.floor(m.duration * 1000) / 1000))
+      note.textContent =
+        '原片 ' + m.duration.toFixed(2) + ' 秒 · 拖动或暂停选取形象'
+    }
+  }
+  m.onerror = () => {
+    if (key === token) error(Error('无法播放该视频，请选择此浏览器支持的原片'))
+  }
+}
+async function captureFrame(m, movie) {
+  const canvas = el('canvas')
+  canvas.width = m.videoWidth
+  canvas.height = m.videoHeight
+  const ctx = canvas.getContext('2d')
+  if (!movie) ctx.drawImage(m, 0, 0)
+  else {
+    const notReady = '当前画面尚未就绪，请播放原片并暂停后再提取。'
+    if (!ctx || !canvas.width || !canvas.height || m.seeking) throw Error(notReady)
+    // A metadata-only preview can still be awaiting its first drawable
+    // frame. Snapshot the paused timestamp before any asynchronous work.
+    let frame
+    try {
+      if (typeof VideoFrame === 'function') frame = new VideoFrame(m)
+      ctx.drawImage(frame || m, 0, 0, canvas.width, canvas.height)
+    } catch {
+      throw Error(notReady)
+    } finally {
+      frame?.close()
+    }
+    // A no-op draw leaves a valid but completely transparent PNG. Check
+    // alpha only, in bounded strips so black scenes are preserved.
+    let visible = false
+    for (let y = 0; y < canvas.height && !visible; y += 32) {
+      const { data } = ctx.getImageData(0, y, canvas.width, Math.min(32, canvas.height - y))
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i]) { visible = true; break }
+      }
+    }
+    if (!visible) throw Error(notReady)
+  }
+  const blob = await new Promise((resolve) =>
+    canvas.toBlob(resolve, 'image/png'),
+  )
+  if (!blob) throw Error('无法提取该帧')
+  if (!movie) return blob
+  const { framePNG } = await import('/artip/render.js')
+  return framePNG(blob, movie)
+}
+const instructions = [
+  'outfit',
+  'motion',
+  'expression',
+  'scene',
+  'camera',
+  'tone',
+  'light',
+  'props',
+]
+const phrases = [
+  [
+    /国家级|最高级|最佳|全网第一|世界第一|全国第一|最顶级|最强|独一无二|绝无仅有|史上最/gu,
+    '绝对化表述',
+    '核对具体语境、范围与依据。介绍可验证的产品特点，避免无依据的排名。',
+    '',
+  ],
+  [
+    /全网最低价?|历史最低价?|全网最便宜|最低价|原价\s*\d+元|最后[一二三四五六七八九十\d]+件|仅限今天/gu,
+    '促销与比价',
+    '核对比较范围、价格记录、库存和活动截止时间，无法证实时删除该承诺。',
+    null,
+  ],
+  [
+    /包治百病|根治|药到病除|治愈率|永久治愈|无副作用|零副作用|治疗失眠|降血糖|抗癌/gu,
+    '疾病与功效',
+    '核对产品类别与批准范围。不要将普通商品宣传为治疗手段，特殊品类请人工审核。',
+    null,
+  ],
+  [
+    /保本保息|稳赚不赔|稳赚不亏|保证收益|零风险|无风险|躺赚|年化收益保证/gu,
+    '投资与收益',
+    '移除收益保证，说明实际条件和风险。',
+    null,
+  ],
+  [
+    /包过|保证通过|保录取|百分百通过|保证升学|保证就业/gu,
+    '教育与培训',
+    '避免对考试结果、录取或就业作保证，改为介绍课程内容。',
+    null,
+  ],
+  [
+    /100\s*[%％](?:有效|安全|成功|正品|通过)|百分之百(?:有效|安全|成功)|人人有效|立刻见效|保证有效|无效退款/gu,
+    '效果承诺',
+    '核对证据、适用条件及售后条款，避免无条件承诺。',
+    null,
+  ],
+  [
+    /权威认证|专家推荐|销量冠军|销量领先|官方指定|国家认证|万人推荐/gu,
+    '背书与数据',
+    '核验数据来源、授权和适用范围，缺少依据请删除。',
+    null,
+  ],
+  [
+    /加我微信|加微信|私信领福利|扫码加群|站外交易|私下转账/gu,
+    '引流与交易',
+    '核对当前平台的经营及导流规则，优先使用平台允许的交易入口。',
+    null,
+  ],
+  [
+    /1[3-9]\d{9}(?!\d)|\d{17}[\dXx](?!\d)/gu,
+    '个人信息',
+    '请确认确需披露并具备授权，优先移除个人信息。',
+    '[已隐去]',
+  ],
+]
+function review(text) {
+  const list = policyHits(text)
+  for (const [pattern, title, reason, replacement] of phrases) {
+    for (const m of text.matchAll(pattern)) {
+      if (title === '个人信息' && m.index && /\d/.test(text[m.index - 1]))
+        continue
+      list.push({ word: m[0], start: m.index, title, reason, replacement })
+    }
+  }
+  return list.sort((a, b) => a.start - b.start)
+}
+function checkpoints(d) {
+  const hits = review(d.script)
+  const blocked = severe(d.script) || hits.some((x) => x.blocked)
+  $('warnings').textContent = blocked
+    ? '高风险内容 · 请先修改并重新检查'
+    : hits.length ? hits.length + ' 处建议复核 · 查看与修改'
+      : '检查营销表述、隐私与发布事项'
+  $('risk').classList.toggle('warn', blocked || !!hits.length)
+  const chars = d.script.replace(/[\s，。？！、…；：,.!?]/gu, '').length
+  const length = Math.ceil(chars / 4)
+  $('estimate').textContent = chars
+    ? '约 ' + length + ' 秒' + (length > +d.seconds ? ' · 可能超时' : '')
+    : '约 4 字 / 秒'
+  $('undo').disabled = !d.undo?.length
+  $('count').textContent = d.script.length + ' / 2000'
+  const sound = get(d.speaker), issue = voiceIssue(d, sound)
+  const player = $('listen').querySelector('audio')
+  if (issue) {
+    player?.pause()
+    player?.remove()
+  } else if (sound && !player) $('listen').prepend(media('voice', src(sound)))
+  $('soundHint').textContent = issue || (
+    d.speaker === 'original'
+      ? '当前使用原片声音。改字只改变字幕，换口播请重录或导入新音轨。'
+      : d.speaker === 'mute'
+        ? '当前为无声作品。需要口播可在下方写稿后录音。'
+        : androidApp
+          ? '改稿后点离线配音，按新文案朗读。口型不会自动改变。'
+          : '使用所选音轨。修改字幕不会改变声音或嘴形。')
+  $('sourceTools').hidden = $('manualCuts').hidden =
+    get(d.visual)?.kind !== 'video'
+  $('matchSource').hidden = (!androidApp && !imageStudioAvailable) || get(d.visual)?.kind !== 'video'
+  $('cutInfo').replaceChildren()
+  $('seconds').readOnly = !!d.cuts
+  if (d.cuts) {
+    $('cutInfo').append(
+      el(
+        'small',
+        'meta',
+        '按行对应 ' +
+          d.cuts.length +
+          ' 段原片，共 ' +
+          d.seconds +
+          ' 秒。每行一个片段。',
+      ),
+      button('调整片段', () => cutSheet(d.cuts)),
+      button('退出分段', () => {
+        delete d.cuts
+        d.seconds = '10'
+        creation()
+      }),
+    )
+  }
+}
+function remember(d) {
+  d.undo = [...(d.undo || []).slice(-19), d.script]
+}
+function writeText(value, rememberOld = true) {
+  if (value.length > 2000)
+    throw Error('文案超过 2000 字，请分批编辑，原稿已保留')
+  const d = draft()
+  if (rememberOld && value !== d.script) remember(d)
+  d.script = value
+  $('script').value = value
+  $('renderRights').checked = false
+  checkpoints(d)
+}
+function checkSheet(after) {
+  const d = draft(),
+    text = d.script,
+    hits = review(text),
+    blocked = severe(text) || hits.some((x) => x.blocked),
+    snapshot = renderSnapshot(d)
+  const key = show(
+    '发布前检查',
+    el(
+      'p',
+      'meta',
+      '中国大陆 · 常见广告及内容风险提示。仅检查文案，不代表平台审核结论。请同时检查原声音轨和画面。',
+    ),
+  )
+  body.append(
+    el(
+      'p',
+      blocked ? 'riskNote' : 'tip',
+      blocked
+        ? '文案包含高风险内容，不能继续生成。请先修改并重新检查。'
+        : hits.length ? '发现 ' + hits.length + ' 处待复核表述，可逐项修改。'
+          : '未命中本机词表，请继续核对事实和授权。',
+    ),
+  )
+  const valid = () => {
+    if (key !== token) return false
+    if (drafts.get(active) !== d || text !== d.script || renderSnapshot(d) !== snapshot) staleData()
+    return true
+  }
+  function appendHit(hit) {
+    const { word, start, title, reason, replacement } = hit,
+      end = start + word.length
+    const edit = el('input')
+    edit.value = replacement ?? ''
+    edit.placeholder = '填写符合事实的表述，留空将删除'
+    edit.maxLength = 300
+    const row = el(
+      'div',
+      'review',
+      el('b', '', (hit.blocked ? '高风险 · ' : '') + title),
+      el(
+        'p',
+        '',
+        text.slice(Math.max(0, start - 10), start),
+        el('mark', '', word),
+        text.slice(end, end + 10),
+      ),
+      el('small', 'meta', reason),
+      edit,
+    )
+    row.append(
+      button('应用修改', () => {
+        if (!valid()) return
+        writeText(text.slice(0, start) + edit.value + text.slice(end))
+        checkSheet()
+      }),
+      button('定位原文', () => {
+        if (!valid()) return
+        close()
+        setStage(0)
+        $('script').focus()
+        // Textareas normalize CRLF even if a restored draft kept both units.
+        const offset = (i) => text.slice(0, i).replace(/\r\n?/g, '\n').length
+        $('script').setSelectionRange(offset(start), offset(end))
+      }),
+    )
+    body.append(row)
+  }
+  let shown = 0
+  function appendBatch() {
+    const end = Math.min(hits.length, shown + 40)
+    while (shown < end) appendHit(hits[shown++])
+    if (shown < hits.length) {
+      const more = button('继续查看（已显示 ' + shown + ' / ' + hits.length + ' 处）', () => {
+        if (!valid() || shown !== end) return
+        more.remove()
+        appendBatch()
+      }, 'primary')
+      body.append(more)
+      return
+    }
+    body.append(
+      el(
+        'div',
+        'choice',
+        el('b', '', '发布前再确认'),
+        el(
+          'p',
+          'meta',
+          '核对价格、数据来源、行业资质、肖像及音乐授权。涉及商业推广、AI 合成时核对发布平台的标识要求。',
+        ),
+        el(
+          'small',
+          '',
+          '参考《中华人民共和国广告法》及《广告绝对化用语执法指南》。需结合具体语境判断。',
+        ),
+      ),
+    )
+    if (after && !blocked)
+      body.append(button('已人工复核，继续生成', () => {
+        if (!valid()) return
+        close()
+        return after()
+      }, 'primary'))
+    else body.append(button('返回编辑', close, 'primary'))
+  }
+  appendBatch()
+}
+const templates = [
+  [
+    '好物介绍',
+    '你是不是也遇到过【痛点】？\n今天试试【产品】。\n看这里，【演示具体操作】。\n适合【使用场景】，使用时注意【限制】。',
+  ],
+  [
+    '知识科普',
+    '【问题】到底是怎么回事？\n先看一个例子，【例子】。\n记住两点，第一，【要点】。第二，【要点】。\n资料来源是【来源】。',
+  ],
+  [
+    '门店探访',
+    '今天来到【城市】的【门店】。\n带你看看【真实体验】。\n【项目】的价格是【价格】，适用时间是【日期】。',
+  ],
+  [
+    '经验分享',
+    '以前我也常常【困扰】。\n后来我试了【做法】。\n我的实际感受是【感受】，也有【局限】。',
+  ],
+  [
+    '活动预告',
+    '【活动】将在【时间】开始。\n面向【人群】，参与方式是【步骤】。\n请留意【截止时间和条件】。',
+  ],
+]
+function templateSheet() {
+  show(
+    '选择文案模板',
+    el('p', 'meta', '在原稿后追加，发布前请用真实信息替换括号内容。'),
+  )
+  for (const [title, text] of templates)
+    body.append(
+      el(
+        'div',
+        'review',
+        el('b', '', title),
+        el('p', 'meta', text),
+        button('使用模板', () => {
+          writeText([draft().script, text].filter(Boolean).join('\n'))
+          close()
+        }),
+      ),
+    )
+}
+function findSheet() {
+  const a = textField('', '查找内容'),
+    b = textField('', '替换为，留空将删除')
+  a.maxLength = b.maxLength = 2000
+  show(
+    '查找替换',
+    a,
+    b,
+    button(
+      '全部替换',
+      () => {
+        if (!a.value || !draft().script.includes(a.value))
+          throw Error('未找到内容')
+        writeText(draft().script.split(a.value).join(b.value))
+        close()
+      },
+      'primary',
+    ),
+  )
+}
+function editSettings(data) {
+  const result = { ai: data?.ai === true }
+  for (const k of [...fields, 'visual'])
+    if (typeof data?.[k] === 'string' && data[k].length <= 2000)
+      result[k] = data[k]
+  if (
+    Array.isArray(data?.cuts) &&
+    data.cuts.length > 0 &&
+    data.cuts.length <= 150 &&
+    data.cuts.every(
+      (c) =>
+        Number.isFinite(c.start) &&
+        Number.isFinite(c.end) &&
+        c.start >= 0 &&
+        c.end > c.start &&
+        typeof c.text === 'string' &&
+        c.text.length <= 2000,
+    )
+  )
+    result.cuts = data.cuts.map(({ start, end, text }) => ({
+      start,
+      end,
+      text,
+    }))
+  return result
+}
+function reopen(job) {
+  const d = editSettings(job.recipe || job)
+  const role = get(job.role)
+  const original = get(d.visual)
+  if (!d.visual && job.recipe) {
+    active = role.id
+    drafts.delete(active)
+    Object.assign(draft(), d)
+    close()
+    go('create')
+    return
+  }
+  if (
+    !original ||
+    original.role !== job.role ||
+    !['image', 'video'].includes(original.kind)
+  ) {
+    const prior = drafts.get(job.role), snapshot = JSON.stringify(prior)
+    const owner = recordMetadata(role), text = job.script
+    const key = show(
+      '原素材已移除',
+      el('p', 'meta', '无法还原画面，仍可复制文案到角色的创作页。'),
+      button(
+        '仅复用文案',
+        () => {
+          if (key !== token) return
+          if (role?.kind !== 'role' || owner !== recordMetadata(get(job.role)) ||
+              drafts.get(job.role) !== prior || JSON.stringify(prior) !== snapshot) staleData()
+          if (typeof text !== 'string' || text.length > 2000) throw Error('无法复用这份文案，原稿已保留。')
+          active = role.id
+          close()
+          go('create')
+          writeText(text)
+          if (d.ai) draft().ai = true
+        },
+        'primary',
+      ),
+    )
+    return
+  }
+  active = role.id
+  drafts.delete(active)
+  const fresh = draft()
+  Object.assign(fresh, d, { script: job.script })
+  const missing =
+    d.speaker &&
+    !['original', 'mute'].includes(d.speaker) &&
+    get(d.speaker)?.role !== active
+  if (missing) fresh.speaker = 'mute'
+  close()
+  go('create')
+  $('script').scrollIntoView({ block: 'center' })
+  if (missing || !job.recipe) toast('原音轨设置不可用，请重新核对声音')
+}
+function saved(role) {
+  return role?.notes || []
+}
+async function saveNote() {
+  const d = draft()
+  if (!d.script.trim()) throw Error('请先输入文案')
+  const r = current()
+  if (!r) return roleForm(false, () => saveNote().catch(error))
+  if (saved(r).length >= 30)
+    throw Error('每个角色最多 30 份草稿，请先删除不需要的草稿')
+  const btn = $('draftSave')
+  btn.textContent = '保存中…'
+  try {
+    await save({
+      ...r,
+      notes: [
+        { id: uid(), created: Date.now(), recipe: editSettings(d) },
+        ...saved(r),
+      ],
+    }, r)
+  } finally {
+    btn.textContent = '存草稿'
+  }
+  toast('文案和创作设置已保存到本机')
+}
+function notesSheet() {
+  const role = current()
+  const notes = saved(role)
+  show(
+    '草稿箱',
+    el(
+      'p',
+      'meta',
+      notes.length ? '当前角色 · ' + role.name : '当前角色没有本机草稿',
+    ),
+  )
+  for (const x of notes)
+    body.append(
+      el(
+        'div',
+        'review',
+        el('small', 'meta', new Date(x.created).toLocaleString('zh-CN')),
+        el('p', '', x.recipe.script.slice(0, 90)),
+        button('恢复草稿', () =>
+          reopen({ ...x, role: role.id, script: x.recipe.script }),
+        ),
+        button(
+          '删除',
+          () =>
+            ask('删除草稿', '这份本机草稿将被删除。', async () => {
+              await save({ ...role, notes: notes.filter((n) => n.id !== x.id) }, role)
+              notesSheet()
+            }),
+          'danger',
+        ),
+      ),
+    )
+}
+
+function parseSrt(input) {
+  const parts = input
+    .trim()
+    .replace(/\r/g, '')
+    .split(/\n\s*\n/)
+  if (parts.length > 150) throw Error('单次最多 150 句，请先分段')
+  const result = []
+  function time(t) {
+    const [h, m, s, ms] = t.split(/[:,.]/).map(Number)
+    if (m >= 60 || s >= 60) throw Error('请检查字幕时间码')
+    return Math.round(((h * 60 + m) * 60 + s + ms / 1000) * 30)
+  }
+  for (const part of parts) {
+    const match = part.match(
+      /^(?:\d+\s+)?(\d\d:\d\d:\d\d[,.]\d{3})\s*-->\s*(\d\d:\d\d:\d\d[,.]\d{3})[^\n]*\n([\s\S]+)$/,
+    )
+    if (!match) throw Error('请导入带完整起止时间的 SRT 字幕文件')
+    const start = time(match[1]),
+      end = time(match[2]),
+      text = match[3].replace(/\s+/g, ' ').trim()
+    if (end <= start || start < (result.at(-1)?.end || 0) || !text)
+      throw Error('字幕存在重叠、空句或无效时间，请检查后重试')
+    result.push({ start, end, text })
+  }
+  return result
+}
+function cutSheet(cuts, source) {
+  const d = draft(),
+    video = source || get(d.visual)
+  if (video?.kind !== 'video') throw Error('请先选择原视频画面')
+  const edits = d.script.split('\n')
+  const rows = cuts.map((cut, i) => {
+    const chk = Object.assign(el('input'), { type: 'checkbox', checked: true })
+    const text =
+      cuts === d.cuts && edits.length === cuts.length ? edits[i] : cut.text
+    const node = el(
+      'label',
+      'cutrow',
+      chk,
+      el(
+        'span',
+        '',
+        text,
+        el(
+          'small',
+          '',
+          (cut.start / 30).toFixed(2) +
+            ' – ' +
+            (cut.end / 30).toFixed(2) +
+            ' 秒',
+        ),
+      ),
+    )
+    return { chk, node, cut: { ...cut, text } }
+  })
+  const status = el('p', 'tip')
+  const selected = () => rows.filter((r) => r.chk.checked).map((r) => r.cut)
+  const frames = () => selected().reduce((n, c) => n + c.end - c.start, 0)
+  const sync = () =>
+    (status.textContent =
+      '保留 ' +
+      selected().length +
+      ' 句 · ' +
+      (frames() / 30).toFixed(2) +
+      ' 秒')
+  sync()
+  for (const r of rows) r.chk.onchange = sync
+  show(
+    '按字幕剪原片',
+    el(
+      'p',
+      'meta',
+      '取消勾选会同时移除该句的画面和原声。只拼接勾选的时间段，句间空白不保留。应用后将替换当前文案，保留原文件。',
+    ),
+    status,
+    ...rows.map((r) => r.node),
+    button(
+      '应用到创作',
+      () => {
+        if (review && !review.valid(source)) return
+        const spans = selected(),
+          count = frames()
+        if (count < 30 || count > 1800) throw Error('请保留 1 至 60 秒内容')
+        const text = spans.map((x) => x.text).join('\n')
+        if (text.length > 2000) throw Error('所选字幕超过 2000 字')
+        d.visual = video.id
+        d.cuts = spans
+        d.seconds = String(Number((count / 30).toFixed(4)))
+        d.speaker = 'original'
+        writeText(text)
+        close()
+        creation()
+      },
+      'primary',
+    ),
+  )
+  const review = source && watchSpeech(d)
+}
+async function importText(file) {
+  if (file.size > 1048576) throw Error('文本文件不能超过 1 MB')
+  const key = token, role = active, d = draft()
+  const { script, visual, cuts } = d
+  const raw = await file.arrayBuffer()
+  if (token !== key || role !== active || draft() !== d ||
+      d.script !== script || d.visual !== visual || d.cuts !== cuts) return
+  let text
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(raw)
+  } catch {
+    text = new TextDecoder('gb18030', { fatal: true }).decode(raw)
+  }
+  if (/\.srt$/i.test(file.name)) return cutSheet(parseSrt(text))
+  writeText(text.replace(/\r\n?/g, '\n'))
+  close()
+}
+
+function manualCuts() {
+  const d = draft(),
+    x = get(d.visual)
+  if (x?.kind !== 'video') throw Error('请先选择原片视频')
+  const player = media('video', src(x)),
+    rows = el('div', 'marks'),
+    status = el('p', 'meta'),
+    marks = []
+  player.preload = 'auto'
+  const split = button(
+    '在此分句',
+    () => {
+      if (!Number.isFinite(player.duration)) throw Error('请等待视频加载')
+      const f = Math.round(player.currentTime * 30)
+      if (
+        f <= 0 ||
+        f >= Math.floor(player.duration * 30 + 0.001) ||
+        marks.includes(f)
+      )
+        throw Error('请在片段中间选择一个新位置')
+      if (marks.length >= 149) throw Error('每次最多 150 段')
+      player.pause()
+      marks.push(f)
+      marks.sort((a, b) => a - b)
+      redraw()
+    },
+    'small dark',
+  )
+  const clear = button('清除分句', () => {
+    marks.length = 0
+    redraw()
+  })
+  function redraw() {
+    rows.replaceChildren(
+      ...marks.map((f) =>
+        button(
+          (f / 30).toFixed(2) + ' 秒 ×',
+          () => {
+            marks.splice(marks.indexOf(f), 1)
+            redraw()
+          },
+          'small',
+        ),
+      ),
+    )
+    status.textContent =
+      '已分为 ' + (marks.length + 1) + ' 段。点时间可移除分界。'
+  }
+  redraw()
+  const copy = el('textarea')
+  copy.rows = 4
+  copy.placeholder = '按原片顺序每行写一句，下一步可选择保留的内容。'
+  copy.maxLength = 2000
+  copy.spellcheck = false
+  copy.value = d.script
+  show(
+    '手动分句',
+    player,
+    el('div', 'line', split, clear),
+    status,
+    rows,
+    copy,
+    button(
+      '选择要保留的片段',
+      () => {
+        player.pause()
+        if (!Number.isFinite(player.duration)) throw Error('请等待视频加载')
+        const lines = copy.value.trim().split('\n'),
+          times = [0, ...marks, Math.floor(player.duration * 30 + 0.001)]
+        if (lines.length !== times.length - 1 || lines.some((l) => !l.trim()))
+          throw Error(
+            '当前有 ' + (times.length - 1) + ' 段，请每段填写一行文案',
+          )
+        cutSheet(
+          lines.map((l, i) => ({
+            start: times[i],
+            end: times[i + 1],
+            text: l.trim(),
+          })),
+        )
+      },
+      'primary',
+    ),
+  )
+}
+
+function imports() {
+  show(
+    '导入文案',
+    el(
+      'p',
+      'tip',
+      'TXT 替换当前文案，支持 UTF-8 与 GB18030。SRT 可按时间码剪辑已选视频。',
+    ),
+    picker('选择 TXT 或 SRT 文件', '.txt,.srt', false, importText),
+  )
+}
+function checkCut(d) {
+  if (!d.cuts) return
+  const lines = d.script.split('\n')
+  if (lines.length !== d.cuts.length || (lines.some((s) => !s.trim()) &&
+      !(d.cuts.length === 1 && d.font === 'off' && d.speaker === 'original')))
+    throw Error('请保持一行对应一句。删句请点“调整片段”。')
+  if (get(d.visual)?.kind !== 'video') throw Error('分段剪辑需要原视频')
+}
+function runRender() {
+  const d = draft()
+  if (typeof imageStudioAvailable !== 'undefined' && imageStudioAvailable &&
+      get(d.visual)?.kind === 'video' && directionText(d).trim() &&
+      appliedDirections.get(d) !== renderSnapshot(d))
+    throw Error('有未核对的导演要求。请在镜头页解析并应用，或清空要求后按手动设置剪辑。')
+  if (!d.script.trim() && !(d.font === 'off' && d.speaker === 'original' && get(d.visual)?.kind === 'video'))
+    throw Error('请填写文案，或选择原视频声音并关闭字幕。')
+  if (!get(d.visual)) throw Error('请先选择形象或视频')
+  if (!$('renderRights').checked) throw Error('请核对内容并确认授权')
+  const issue = voiceIssue(d, get(d.speaker))
+  if (issue) throw Error(issue)
+  checkCut(d)
+  if (
+    /【(?:痛点|产品|演示具体操作|使用场景|限制|问题|例子|要点|来源|城市|门店|真实体验|项目|价格|日期|困扰|做法|感受|局限|活动|时间|人群|步骤|截止时间和条件)】/.test(
+      d.script,
+    )
+  )
+    throw Error('请先补充模板中的【占位内容】')
+  if (severe(d.script)) throw Error('包含高风险内容，须先修改并重新检查')
+  if (review(d.script).length) {
+    const approved = renderSnapshot(d)
+    return checkSheet(() => {
+      if (draft() !== d || renderSnapshot(d) !== approved) staleData()
+      return generate()
+    })
+  }
+  return generate()
+}
+async function previewCaption() {
+  const d = draft(),
+    visual = get(d.visual)
+  if (!visual || !d.script.trim()) throw Error('请选择画面并填写文案')
+  checkCut(d)
+  // show() runs the active sheet's cleanup. Never let an older preview call
+  // it after a new export has started or a different draft has been selected.
+  const key = token, role = active, page = tab, step = stage
+  const settings = editSettings(d)
+  let left = false
+  const leave = () => { left = true }
+  const valid = () => !left && key === token && role === active && page === tab &&
+    step === stage && draft() === d && get(visual.id) === visual &&
+    JSON.stringify(editSettings(d)) === JSON.stringify(settings)
+  window.addEventListener('pagehide', leave)
+  try {
+    const { preview } = await import('/artip/render.js')
+    if (!valid()) return
+    const canvas = await preview(visual, settings)
+    if (!valid()) return
+    show(
+      '首帧预览',
+      canvas,
+      el('p', 'tip', '仅预览构图与首句样式，生成后请完整回放核对。'),
+    )
+  } catch (err) {
+    if (valid()) throw err
+  } finally {
+    window.removeEventListener('pagehide', leave)
+  }
+}
+let ascending = false
+function sortDirection() {
+  $('sortDir').textContent = ascending ? '↑' : '↓'
+  const sort = $('order').value === 'role' ? '角色形象' : '生成时间'
+  $('sortDir').setAttribute(
+    'aria-label',
+    sort + (ascending ? '升序，点击切换降序' : '降序，点击切换升序'),
+  )
+}
+$('sortDir').onclick = () => {
+  ascending = !ascending
+  works()
+}
+$('movieIP').onclick = $('remix').onclick = pickMovie
+on($('sourceTools'), () => {
+  const x = get(draft().visual)
+  movieForm(x.blob, x)
+})
+on($('manualCuts'), manualCuts)
+$('templates').onclick = templateSheet
+$('imports').onclick = imports
+$('find').onclick = findSheet
+$('risk').onclick = () => checkSheet()
+on($('breaks'), () => {
+  if (draft().cuts) throw Error('分段剪辑中请保留行数')
+  writeText(
+    draft()
+      .script.replace(/[ \t]+/g, ' ')
+      .replace(/([。？！!?；])\s*/gu, '$1\n')
+      .replace(/\n+/g, '\n')
+      .trim(),
+  )
+})
+$('undo').onclick = () => {
+  const d = draft()
+  if (d.undo?.length) writeText(d.undo.pop(), false)
+}
+on($('draftSave'), saveNote)
+$('draftOpen').onclick = notesSheet
+on($('captionPreview'), previewCaption)
+
+let activeExport = null
+// A separate modal preserves the editor's active sheet, including unsaved
+// downloads whose source URLs and approval are owned by the sheet.
+const exportDialog = $('fileExport'), exportAction = $('exportAction')
+const incompleteFile = '所选位置可能留有不完整的文件，请核对后再使用。'
+function exportStatus(title, note) {
+  $('exportTitle').textContent = title
+  $('exportNote').textContent = note
+}
+function exportProgress(total, written) {
+  const progress = $('exportProgress')
+  const size = (n) => {
+    if (n < 1000) return n + ' B'
+    if (n < 1000000) return (n / 1000).toFixed(1) + ' KB'
+    if (n < 1000000000) return (n / 1000000).toFixed(2) + ' MB'
+    return (n / 1000000000).toFixed(2) + ' GB'
+  }
+  progress.max = total
+  progress.value = written
+  const percent = written === total ? 100 : Math.min(99, Math.floor(100 * written / total))
+  $('exportBytes').textContent = size(written) + ' / ' + size(total)
+  $('exportPercent').textContent = '已写入 ' + percent + '%'
+  progress.setAttribute('aria-valuetext', '已写入 ' + written + ' 字节，共 ' + total + ' 字节')
+}
+function endExport(job, title, note, saved = false) {
+  if (activeExport !== job) return
+  activeExport = null
+  if (!saved) {
+    job.controller.abort()
+    job.pending?.resolve(false)
+    job.pending = null
+    if (job.requested) {
+      try { ArtIPExport.cancel(job.id) } catch { /* The WebView may be gone. */ }
+    }
+  }
+  if (!title) {
+    exportDialog.close()
+    return
+  }
+  exportDialog.dataset.state = saved ? 'done' : 'stopped'
+  exportAction.textContent = saved ? '完成' : '返回'
+  $('exportMeter').hidden = !saved
+  exportStatus(title, note + (!saved && job.writing ? incompleteFile : ''))
+}
+exportAction.onclick = () => {
+  if (activeExport) endExport(activeExport, '已取消导出', '已停止发送数据。')
+  else exportDialog.close()
+}
+exportDialog.oncancel = (e) => {
+  e.preventDefault()
+  exportAction.click()
+}
+window.addEventListener('pagehide', () => {
+  if (activeExport) endExport(activeExport)
+  else if (exportDialog.open) exportDialog.close()
+})
+// Picker acceptance and write completion are separate events. A true return
+// from a bridge method only means that the operation was queued.
+window.artipSaveReady = (id, ready) => {
+  const job = activeExport
+  if (!job || job.id !== id || !job.requested || typeof ready !== 'boolean') return false
+  if (job.writing) return true
+  if (!ready) {
+    job.requested = false
+    endExport(job)
+    return true
+  }
+  job.writing = true
+  exportStatus('正在写入文件', '请保持页面打开。取消后，所选位置可能留有不完整的文件。')
+  writeExport(job)
+  return true
+}
+window.artipExportResult = (id, token, ok) => {
+  const job = activeExport
+  if (!job || job.id !== id || !job.pending || job.pending.token !== token ||
+      typeof ok !== 'boolean') return false
+  job.pending.resolve(ok)
+  job.pending = null
+  return true
+}
+async function exportStep(job, submit) {
+  if (activeExport !== job || job.pending) return false
+  const token = uid()
+  const result = new Promise((resolve) => { job.pending = { token, resolve } })
+  try {
+    if (!submit(token)) return false
+    return await result
+  } finally {
+    job.pending = null
+  }
+}
+async function writeExport(job) {
+  const { id, blob } = job
+  const chunk = 192 * 1024
+  let reason = '文件读取不完整，请重新导出。'
+  try {
+    for (let i = 0; i < blob.size; i += chunk) {
+      const end = Math.min(i + chunk, blob.size)
+      reason = '文件读取不完整，请重新导出。'
+      const block = new Uint8Array(await blob.slice(i, end).arrayBuffer())
+      if ((i === 0 || end === blob.size) && job.verifyExport && activeExport === job)
+        await job.verifyExport()
+      else if (job.verifyPart && activeExport === job) await job.verifyPart()
+      if (activeExport !== job) return
+      if (block.length !== end - i) throw Error()
+      let str = ''
+      for (let j = 0; j < block.length; j += 8192)
+        str += String.fromCharCode(...block.subarray(j, j + 8192))
+      reason = '无法写入，请检查保存位置和剩余空间。'
+      if (!await exportStep(job, (token) => ArtIPExport.writeAsync(id, token, i, btoa(str))))
+        throw Error()
+      if (activeExport !== job) return
+      exportProgress(blob.size, end)
+    }
+    exportStatus('正在确认保存', '数据已写入，正在等待文件关闭。')
+    if (job.verifyExport) await job.verifyExport()
+    if (activeExport !== job) return
+    reason = '未能确认文件已保存。'
+    if (!await exportStep(job, (token) => ArtIPExport.finishAsync(id, token))) throw Error()
+    endExport(job, '已保存到所选位置', '文件已保存，可以返回继续创作。', true)
+  } catch (e) {
+    endExport(job, '导出未完成', e.name === 'StaleDataError' ? e.message : reason)
+  }
+}
+async function photoCapture(fn) {
+  const m = el('video')
+  m.playsInline = true
+  m.muted = true
+  show('拍摄形象', m)
+  let stream
+  const task = captureScope(() => {
+    stopTracks(stream)
+    m.srcObject = null
+  })
+  try {
+    const granted = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: 'user',
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+    })
+    if (!task.valid()) {
+      stopTracks(granted)
+      return task.finish()
+    }
+    stream = granted
+    m.srcObject = stream
+    await m.play()
+    if (!task.valid()) return task.finish()
+  } catch (err) {
+    const visible = task.valid()
+    task.finish()
+    if (visible) throw err
+    return
+  }
+  body.append(
+    button(
+      '拍照',
+      async () => {
+        if (!task.valid()) return task.finish()
+        let blob
+        try {
+          blob = await captureFrame(m)
+        } catch (err) {
+          const visible = task.valid()
+          task.finish()
+          if (visible) throw err
+          return
+        }
+        if (!task.valid()) return task.finish()
+        task.finish()
+        fn(new File([blob], '形象-' + Date.now() + '.png', { type: 'image/png' }))
+      },
+      'primary',
+    ),
+  )
+}
+document.addEventListener('click', async (e) => {
+  const a = e.target.closest('a[download]')
+  if (!a || !androidApp || !window.ArtIPExport || !a.href.startsWith('blob:'))
+    return
+  e.preventDefault()
+  if (activeExport || exportDialog.open) return
+  const job = {
+    id: uid(), name: a.download, verifyExport: a.verifyExport, verifyPart: a.verifyPart, controller: new AbortController(),
+  }
+  activeExport = job
+  try {
+    exportDialog.dataset.state = 'running'
+    exportAction.textContent = '取消导出'
+    $('exportName').textContent = job.name
+    $('exportMeter').hidden = true
+    exportStatus('正在准备导出', '正在读取本机文件…')
+    exportDialog.showModal()
+    const response = await fetch(a.href, { signal: job.controller.signal })
+    if (!response.ok) throw Error()
+    if (activeExport !== job) return
+    const blob = await response.blob()
+    if (job.verifyExport && activeExport === job) await job.verifyExport()
+    if (activeExport !== job) return
+    if (!blob.size) throw Error()
+    job.blob = blob
+    exportProgress(blob.size, 0)
+    $('exportMeter').hidden = false
+    exportStatus('请选择保存位置', '如需保留在手机上，请选择本机文件夹。')
+    job.requested = true
+    if (!ArtIPExport.choose(job.id, job.name, blob.type, blob.size)) throw Error()
+  } catch (err) {
+    endExport(job, '导出失败', err.name === 'StaleDataError' ? err.message : '请重新打开文件后再试。')
+  }
+})
+
+const androidApp = location.origin === 'https://appassets.androidplatform.net'
+const cloudAvailable = false
+const imageStudioAvailable = location.origin === 'http://127.0.0.1:18299'
+const offlineCopy = imageStudioAvailable
+  ? '选择解析剪辑时，会把导演提示和拍摄要求发送给 OpenAI。点击生成时会发送图片描述给 OpenAI。静态造型设计还会发送头部参考和生成图以检查画面。'
+  : '当前仅使用本机工具，文案不会发送到云端。'
+let stage = 0
+const modeNames = {
+  write: '灵感成稿',
+  polish: '口语润色',
+  shorten: '按时长精简',
+  storyboard: '分镜设计',
+  director: '导演提示',
+  title: '标题与摘要',
+  review: '语境复核',
+}
+function setStage(n, scroll = true) {
+  stage = n
+  document.querySelectorAll('.stage').forEach((s, i) => (s.hidden = n !== i))
+  document
+    .querySelectorAll('[data-step]')
+    .forEach((b, i) => b.setAttribute('aria-pressed', n === i))
+  $('backStep').hidden = !n
+  $('nextStep').hidden = n === 3
+  $('nextStep').textContent = ['选择角色', '设置镜头', '预览与生成', ''][n]
+  $('nextStep').append(icon('arrow'))
+  document.querySelectorAll('audio,video').forEach((m) => m.pause())
+  const d = draft(),
+    v = get(d.visual),
+    audio = get(d.speaker),
+    issue = voiceIssue(d, audio)
+  $('recap').replaceChildren(
+    el(
+      'div',
+      'line',
+      el('b', '', '导出设置'),
+      button('改文案', () => setStage(0)),
+    ),
+    el('p', 'summary', d.script || (d.font === 'off' && d.speaker === 'original' ? '原片同期声 · 无字幕' : '还没有文案，请返回第一步输入。')),
+    el(
+      'small',
+      '',
+      (current()?.name || '未选角色') +
+        ' · ' +
+        (v?.name || '未选画面') +
+        ' · ' +
+        (issue ? '配音待更新' : audio?.name ||
+          (d.speaker === 'original' ? '原声' : '无声 · 仅字幕')),
+    ),
+  )
+  if (n === 3 && directionText(d).trim()) {
+    const applied = appliedDirections.get(d) === renderSnapshot(d)
+    $('recap').append(el('p', 'tip', applied ? '已应用核对过的原片剪辑设置。' :
+      '导演提示尚未执行。仅作拍摄参考的内容不会改变原片或照片。'), el('p', 'meta', directionText(d)))
+  }
+  if (n === 3 && v) {
+    const clip = media(v.kind, src(v), v.name)
+    if (v.kind === 'video' && d.speaker !== 'original')
+      clip.defaultMuted = clip.muted = true
+    $('recap').append(el('p', 'meta', '原素材核对，未应用剪辑、字幕或混音。'), clip)
+    if (issue) $('recap').append(el('p', 'riskNote', issue))
+    else if (audio?.kind === 'voice' && audio.role === active)
+      $('recap').append(el('small', 'meta', '所选音轨 · 单独试听'), media('voice', src(audio)))
+  }
+  if (scroll) scrollTo(0, 0)
+}
+document
+  .querySelectorAll('[data-step]')
+  .forEach((b) => (b.onclick = () => setStage(+b.dataset.step)))
+$('backStep').onclick = () => setStage(Math.max(0, stage - 1))
+$('nextStep').onclick = () => setStage(Math.min(3, stage + 1))
+const legalRows = [
+  [
+    '使用范围',
+    'ArtIP 由 OpenGodAI 开发。生效日期为 2026 年 12 月 15 日。仅在有权处理素材时使用。你保留原有内容权益，并授权为本次请求进行必要处理。结果可能不准确，请核实后再传播。禁止冒名、诈骗、侵权、绕过审核或移除生成标识。',
+  ],
+  [
+    '本机数据与权限',
+    '昵称、角色、选取的文件、草稿和作品保存在本机。安卓版内置语音模型，转写和配音在设备完成，选用参考音色时，在本机内存中提取人声特征用于合成，处理后释放，不上传。仅限本人或明确授权的成年人的声音。音色使用设置只在本机按录音文件摘要匹配，删除录音仍保留设置。备份不含这些设置。清空全部数据会清除设置，不会移除模型文件。导出备份为未加密文件，不含云端密钥。仅在你选择拍摄、录音或导入时请求权限，可在系统设置中撤回。拒绝授权仍可编辑文案。卸载、清除网站数据或换域名可能导致本机内容不可用。',
+  ],
+  [
+    '选择云端处理',
+    cloudAvailable
+      ? '仅当你主动选择 DeepSeek 并同意本次请求时，应用才将确认页中的文案、时长和镜头提示经 OpenGodAI 网关发送至 DeepSeek。不传输图片、视频、音轨。拒绝不影响本机编辑。'
+      : offlineCopy,
+  ],
+  [
+    '留存和地域',
+    androidApp
+      ? '保存文件时，请选择本机位置。若选择云盘，文件将由对应的服务商处理。备份中包含私人素材，请妥善保管。'
+      : 'OpenGodAI 网关不建立用户作品库，不持久化请求正文、密钥或媒体。为限制滥用，内存中按网络地址摘要记录当日次数。连接涉及 IP 地址、时间和设备网络信息。第三方可能在境外处理并依其政策保留日志、文本和结果。删除本机内容不会删除第三方副本。未确认处理地域、接收方和合法授权时请勿发送个人信息。',
+  ],
+  [
+    '未成年人及敏感信息',
+    '云端测试仅面向成年人。不得上传未成年人的脸、声音或隐私。处理他人的面部、声音须事先取得本人针对合成目的的单独授权。请勿上传证件、账号凭据、住址、病历等敏感信息。不得利用合成内容误导或损害任何人。',
+  ],
+  [
+    '发布与风险',
+    '政治和公共信息需核实来源。禁止宣扬恐怖暴力、毒品、色情、赌博、诈骗、宗教仇恨或侵害未成年人。本机词表与云端复核仅为辅助，不等同于发布许可。出现疑问请停止传播并人工核实。对 AI 生成内容保留可见标识，并按发布平台要求申报。',
+  ],
+  [
+    '管理、撤回和投诉',
+    '可在「我的」备份、删除或清空本机数据。拒绝本次确认即可停止发送。如需查询、更正、删除、撤回、投诉或反馈侵权，请联系 OpenGodAI，邮箱 OpenGodAI@gmail.com。',
+  ],
+]
+function legal() {
+  show(
+    '隐私与用户协议',
+    ...legalRows.map(([title, copy]) =>
+      el('div', 'policy', el('b', '', title), el('p', 'meta', copy)),
+    ),
+    button('关闭', close, 'primary'),
+  )
+}
+$('legal').onclick = $('privacyLink').onclick = legal
+function releaseNotice() {
+  return el(
+    'p',
+    'tip',
+    '安卓 0.4.0 和教程已撤下。动态数字人口播尚未通过画面和声音验收。请勿分发旧版。',
+  )
+}
+function consent(text) {
+  const box = el('input')
+  box.type = 'checkbox'
+  return { box, node: el('label', 'consent', box, text) }
+}
+async function request(data, signal) {
+  if (!cloudAvailable || data.consent !== true) throw Error('本次请求未获授权，未发送文案。')
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-ArtIP-Consent': '2026-12-14',
+  }
+
+  let res
+  try {
+    res = await fetch('/artip/api/editor', {
+      method: 'POST',
+      mode: 'same-origin',
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      cache: 'no-store',
+      body: JSON.stringify(data),
+      headers,
+      signal,
+    })
+  } catch (e) {
+    if (e.name === 'AbortError') throw e
+    throw Error('DeepSeek 暂时无法连接。文案仍在本机，可以继续编辑。')
+  }
+
+  const result = await res
+    .json()
+    .catch(() => ({ error: '云端响应格式错误，请检查网络。' }))
+  if (!res.ok || result?.error) throw Error('服务暂不可用，原稿已保留。')
+  return result
+}
+function directions(d) {
+  return instructions
+    .map((k, i) =>
+      d[k]
+        ? ['服装', '动作', '表情', '场景', '镜头', '语气', '光线', '道具'][i] +
+          '：' +
+          d[k]
+        : '',
+    )
+    .filter(Boolean)
+    .join('\n')
+}
+function readableText(value) {
+  return typeof value === 'string' && /[^\s\u0085\u00ad\u200b-\u200f\u2060\ufeff]/u.test(value)
+}
+// The user can copy titles and storyboards even when there is no Adopt button.
+// Validate the whole response before exposing any of it, including risk notes.
+function checkedVerdict(out) {
+  if (!out || !['allow', 'review', 'block'].includes(out.decision) ||
+      typeof out.result !== 'string' || (out.decision !== 'block' && !readableText(out.result)) ||
+      !Array.isArray(out.risks) || out.risks.length > 40 ||
+      (out.decision !== 'allow' && !out.risks.length) ||
+      out.risks.some((risk) => !readableText(risk) || [...risk].length > 300))
+    throw Error('云端结果不完整，未采用。')
+  if (severe(out.result) || out.risks.some(severe))
+    return { decision: 'block', result: '', risks: ['内容包含高风险信息，未采用。请修改后重新检查。'] }
+  return { decision: out.decision, result: out.decision === 'block' ? '' : out.result, risks: out.risks }
+}
+function aiSheet(mode) {
+  if (!cloudAvailable) return toast(offlineCopy)
+  const d = draft()
+  const input = el('textarea')
+  input.rows = 5
+  input.maxLength = 2000
+  input.spellcheck = false
+  input.placeholder = '输入主题、受众和具体需求…'
+  input.value = d.script
+  const granted = consent(
+    '本人已成年，同意将上方文字、时长和下列镜头提示经 OpenGodAI 网关发送给 DeepSeek 处理本次请求。',
+  )
+  const notes = directions(d), owner = active, snapshot = renderSnapshot(d)
+  const page = tab, step = stage
+  const currentView = (id) => id === token && owner === active && tab === page && stage === step
+  const validDraft = () => drafts.get(owner) === d && renderSnapshot(d) === snapshot
+  // show() retires the previous sheet, including the request when its result opens.
+  const watch = (id, controller) => {
+    const leave = () => { if (token === id) close() }
+    window.addEventListener('pagehide', leave)
+    cleanup = () => {
+      window.removeEventListener('pagehide', leave)
+      controller?.abort()
+    }
+  }
+  input.oninput = () => { granted.box.checked = false }
+  const key = show(
+    modeNames[mode],
+    el('p', 'model', 'DeepSeek · Flash'),
+    input,
+    el('p', 'meta', notes || '没有附加镜头提示'),
+    granted.node,
+    button('查看隐私协议', legal),
+  )
+  const abort = new AbortController()
+  watch(key, abort)
+  const submit = button(
+    '确认并请求 DeepSeek',
+    async () => {
+      if (!currentView(key)) return
+      if (!validDraft()) staleData()
+      if (!granted.box.checked || !readableText(input.value))
+        throw Error('请填写内容并确认本次处理')
+      if (mode !== 'review' && [input.value, notes, input.value + '\n' + notes].some(severe))
+        throw Error('输入包含高风险内容，请先复核和修改。')
+      input.readOnly = granted.box.disabled = true
+      submit.textContent = 'DeepSeek 处理中…'
+      try {
+        let response
+        try {
+          response = await request(
+            {
+              mode,
+              text: input.value,
+              notes,
+              seconds: Math.round(+d.seconds),
+              consent: true,
+            },
+            abort.signal,
+          )
+        } catch (err) {
+          if (currentView(key) && validDraft()) throw err
+          return
+        }
+        if (!currentView(key)) return
+        if (!validDraft()) staleData()
+        const out = checkedVerdict(response)
+        const decision = out.decision === 'allow' && out.risks.length ? 'review' : out.decision
+        const view = show(
+          'AI 生成 · ' + modeNames[mode],
+          el(
+            'p',
+            'model',
+            {
+              allow: '请核对事实和授权',
+              review: '建议人工复核',
+              block: '存在高风险，未采用',
+            }[decision],
+          ),
+          ...out.risks.map((t) => el('p', 'riskNote', t)),
+        )
+        watch(view)
+        if (decision === 'block' || !out.result) return
+        const result = el('textarea')
+        result.value = out.result
+        result.rows = 9
+        result.spellcheck = false
+        body.append(result)
+        const reviewed = consent('我已核对上述提示和当前文字。')
+        const needsReview = () => decision === 'review' || review(result.value).length > 0
+        const refresh = () => {
+          reviewed.box.checked = false
+          reviewed.node.hidden = !needsReview()
+        }
+        result.oninput = refresh
+        refresh()
+        body.append(reviewed.node)
+        const ready = () => {
+          if (!currentView(view)) return false
+          if (!validDraft()) staleData()
+          if (!readableText(result.value) || severe(result.value))
+            throw Error('当前内容不可采用或复制，请先复核并修改。')
+          if (needsReview() && !reviewed.box.checked) throw Error('请先核对提示和文字。')
+          return true
+        }
+        if (!['review', 'title', 'storyboard'].includes(mode))
+          body.append(
+            button(
+              mode === 'director' ? '采用导演提示' : '采用为文案',
+              () => {
+                if (!ready()) return
+                if (mode === 'director') {
+                  if (result.value.length > 1000)
+                    throw Error('请精简至 1000 字以内')
+                  d.director = result.value
+                  $('director').value = d.director
+                  $('renderRights').checked = false
+                } else writeText(result.value)
+                d.ai = true
+                close()
+                setStage(mode === 'director' ? 2 : 0)
+              },
+              'primary',
+            ),
+          )
+        body.append(
+          button('复制结果', async () => {
+            if (!ready()) return
+            const text = result.value
+            const currentCopy = () => currentView(view) && validDraft() && result.value === text
+            try {
+              await navigator.clipboard.writeText(text)
+            } catch (err) {
+              if (currentCopy()) throw err
+              return
+            }
+            if (!currentCopy()) return
+            close()
+            toast('已复制')
+          }),
+        )
+      } finally {
+        input.readOnly = granted.box.disabled = false
+        granted.box.checked = false
+        submit.textContent = '确认并请求 DeepSeek'
+      }
+    },
+    'primary',
+  )
+  body.append(submit)
+}
+if (cloudAvailable) {
+  $('inspire').onclick = () => aiSheet('write')
+  document.querySelectorAll('[data-mode]').forEach((b) => {
+    b.onclick = () => aiSheet(b.dataset.mode)
+  })
+} else {
+  $('inspire').querySelector('span').replaceChildren(
+    '文案模板', el('small', '', '本机填写与修改'),
+  )
+  $('inspire').onclick = templateSheet
+  $('templates').hidden = true
+  document.querySelectorAll('.airow, [data-mode]').forEach((b) => (b.hidden = true))
+  $('script').placeholder = '写下主题、粘贴口播稿或选择文案模板…'
+  $('director').placeholder = '写下节奏、运镜或表演要求…'
+}
+if (imageStudioAvailable) {
+  $('directionTools').hidden = false
+  on($('planDirections'), directionSheet)
+  on($('designDirections'), () => withRole(() => sceneSheet(true)))
+  $('imageStudio').hidden = false
+  $('imageStudio').onclick = () => withRole(imageSheet)
+}
+
+// A plan applies only to the exact draft and selected footage that were reviewed.
+const appliedDirections = new WeakMap()
+const directionCache = new WeakMap()
+function directionText(d) {
+  return [d.director, directions(d)].filter(Boolean).join('\n')
+}
+function plannedEdit(items, text, d) {
+  if (!Array.isArray(items) || !items.length || items.map(i => i.quote).join('') !== text)
+    throw Error('要求没有完整覆盖，设置未改变。')
+  const patch = { speaker: 'original' }
+  const issues = new Set()
+  const controls = {
+    font: ['white', 'yellow', 'panel', 'off'],
+    orientation: ['portrait', 'landscape'],
+    place: ['high', 'middle', 'low'],
+  }
+  for (const item of items) {
+    const { action, start, end } = item
+    if (action === 'original') continue
+    if (action === 'clip') {
+      if (patch.cuts || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+          start < 0 || end - start < 1000 || end - start > 60000 || d.script.trim().includes('\n')) {
+        issues.add('单区间剪辑需要一段文案和未分段的原片。多段请用时间轴编辑。')
+        continue
+      }
+      const from = Math.round(start * .03), to = Math.round(end * .03)
+      if (d.cuts && (d.cuts.length !== 1 || d.cuts[0].start !== from || d.cuts[0].end !== to)) {
+        issues.add('原片已有不同的剪辑区间。请先退出分段，避免覆盖时间轴。')
+        continue
+      }
+      patch.cuts = [{ start: from, end: to, text: d.script.trim() }]
+      patch.seconds = String(+((to - from) / 30).toFixed(4))
+      continue
+    }
+    const key = Object.keys(controls).find(k => controls[k].includes(action))
+    if (!key) issues.add('有要求无法通过原片剪辑完成，请保留原稿或调整要求。')
+    else if (patch[key] && patch[key] !== action) issues.add('同一设置出现冲突。')
+    else patch[key] = action
+  }
+  if (!d.script.trim() && !patch.font && !patch.place) patch.font = 'off'
+  if (!d.script.trim() && (patch.font || d.font) !== 'off') issues.add('请先在文案页填写需要显示的字幕。')
+  if (patch.place && (patch.font || d.font) === 'off') issues.add('字幕关闭时无法设置位置。')
+  return { patch, issues: [...issues] }
+}
+async function directionSheet() {
+  const d = draft(), text = directionText(d)
+  if (!text.trim()) throw Error('请填写导演提示或镜头要求。')
+  if (get(d.visual)?.kind !== 'video') throw Error('请先选用真实原片。')
+  const snapshot = renderSnapshot(d)
+  const controller = new AbortController()
+  const key = show('核对原片剪辑要求', el('p', 'tip', '正在逐项核对，原稿保持不变…'))
+  cleanup = () => controller.abort()
+  const valid = () => token === key && draft() === d && snapshot === renderSnapshot(d)
+  try {
+    const cached = directionCache.get(d)
+    let items = cached?.text === text ? cached.items : null
+    if (!items) {
+      const res = await fetch('/artip/api/directions', {
+        method: 'POST', credentials: 'omit', redirect: 'error', signal: controller.signal,
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8', 'X-ArtIP-Consent': 'openai-directions-v1' },
+        body: text,
+      })
+      items = await res.json()
+      if (!valid()) {
+        if (key === token) staleData()
+        return
+      }
+      if (!res.ok) throw Error(items.error || '未取得有效方案。')
+    }
+    const { patch, issues } = plannedEdit(items, text, d)
+    const merged = { ...d, ...patch }
+    directionCache.set(d, { text, items })
+    const value = k => Array.from($(k).options).find(o => o.value === merged[k])?.text || merged[k]
+    const timing = merged.cuts
+      ? merged.cuts.map(c => (c.start / 30).toFixed(3) + '–' + (c.end / 30).toFixed(3) + ' 秒').join('、')
+      : '从开头取 ' + merged.seconds + ' 秒'
+    body.replaceChildren(
+      ...items.map(i => el('div', 'policy', el('b', '', i.quote),
+        el('p', 'meta', (i.action === 'pending' ? '未能执行 · ' : '') + i.reason))),
+      ...issues.map(s => el('p', 'riskNote', s)),
+    )
+    if (!issues.length) body.append(
+      el('p', 'tip', [timing, '原片同期声', value('orientation'), value('font'), value('place')].join(' · ')),
+      el('p', 'meta', '原片人物与口型保持不变。文案仅用于字幕，剪辑按 30 帧时间轴取整。'),
+      button('应用到剪辑设置', () => {
+        if (!valid()) staleData()
+        Object.assign(d, patch)
+        close()
+        creation()
+        appliedDirections.set(d, renderSnapshot(d))
+        setStage(3)
+      }, 'primary'),
+    )
+    if (issues.length) body.append(button('带入静态造型设计', () => sceneSheet(true)))
+    body.append(button('返回修改', close))
+  } catch (e) {
+    if (key === token) {
+      body.replaceChildren()
+      error(e)
+    }
+  }
+}
+
+// Shared between the director's notes and optional local still generator.
+const wardrobe = [
+  ['scene', '背景', '现代展厅', '社区街道', '办公室', '茶室', '庭院', '摄影棚'],
+  ['motion', '站姿或坐姿', '自然站立', '侧身站立', '倚靠栏杆', '端坐', '放松靠坐', '坐在桌前'],
+  ['motion', '动作', '双手自然下垂', '抬手介绍', '翻书', '双手握杯', '手扶桌面', '向前迈步'],
+  ['expression', '表情', '轻微微笑', '专注倾听', '自然放松', '眉头微蹙'],
+  ['expression', '五官', '保留眼型和鼻型', '眉毛微抬', '目视镜头', '视线略向左'],
+  ['expression', '口形', '自然闭口', '微张嘴', '轻微露齿'],
+  ['outfit', '发型', '低马尾', '短发', '长发披肩', '自然盘发'],
+  ['outfit', '服装', '深蓝西装', '中式棉麻', '针织衫', '休闲衬衫', '工作服'],
+  ['camera', '构图', '全身含双脚', '半身近景', '平视中景', '三分之二侧身'],
+  ['light', '光线', '窗边柔光', '阴天漫射光', '黄昏逆光', '室内暖光'],
+  ['props', '道具', '书本', '茶杯', '手机', '笔记本电脑'],
+  ['scene', '身高与体型'],
+]
+function presetPanel(apply) {
+  const panel = el('details', '', el('summary', '', '人物、造型与空间设置'))
+  const grid = el('div', 'styles')
+  const rows = wardrobe.map(([key, label, ...options]) => {
+    const input = Object.assign(el('input'), { maxLength: 100, placeholder: label === '身高与体型' ? '已知时填写，如 168 cm' : '可自定义' })
+    const pick = el('select')
+    pick.add(new Option('自定义或不指定', ''))
+    for (const name of options) pick.add(new Option(name, name))
+    pick.onchange = () => { input.value = pick.value }
+    input.oninput = () => { pick.value = '' }
+    const group = el('label', '', label)
+    if (options.length) group.append(pick)
+    group.append(input)
+    grid.append(group)
+    return { key, label, input }
+  })
+  const selected = () => rows.filter(r => r.input.value.trim()).map(r => ({
+    key: r.key, label: r.label, value: r.input.value.trim(),
+  }))
+  panel.append(grid, el('small', '', '未填写的身高和体型无法从半身画面确定。单张画面的动作只表现一个瞬间。'))
+  if (apply) panel.append(button('写入拍摄要求', () => apply(selected())))
+  return { panel, selected }
+}
+function fillDirections(rows) {
+  const next = {}
+  for (const { key, label, value } of rows) {
+    const previous = next[key] ?? $(key).value
+    next[key] = [previous, label + '：' + value].filter(Boolean).join('；')
+    if (next[key].length > $(key).maxLength) throw Error(label + '要求过长，未改动原稿。')
+  }
+  for (const [key, value] of Object.entries(next)) {
+    $(key).value = value
+    $(key).oninput()
+  }
+  if (rows.length) toast('已写入拍摄要求。剪辑原片不会自动改变外貌或动作。')
+}
+$('direction').before(presetPanel(fillDirections).panel)
+
+function sceneSheet(fromDirector = false) {
+  const d = draft()
+  const original = get(d.visual)?.kind === 'video' ? d.visual : d.reference
+  const photos = assets('image').filter(x => !x.design && !x.name.startsWith('AI场景-'))
+    .sort((a, b) => Number(b.originalId === original) - Number(a.originalId === original))
+  if (!photos.length) {
+    show('静态造型设计', el('p', 'tip', '请先从视频提取一张清晰正脸，保存到当前角色。'))
+    return
+  }
+  const select = el('select')
+  photos.forEach((p, i) => select.add(new Option(p.name, i)))
+  const custom = presetPanel()
+  const frame = el('canvas', 'scene-frame')
+  const crop = el('canvas', 'scene-crop')
+  const context = frame.getContext('2d')
+  const width = Object.assign(el('input'), { type: 'range', min: 40, max: 216, value: 74 })
+  const height = Object.assign(el('input'), { type: 'range', min: 60, max: 266, value: 102 })
+  const top = Object.assign(el('input'), { type: 'range', min: 200, max: 600, value: 370 })
+  const prompt = Object.assign(el('textarea'), { rows: 3, maxLength: 2000,
+    placeholder: '自由描述风格、姿态、背景、衣着、手势和景别。例如，站在画廊里，穿藏蓝西装，右手摊开介绍作品。' })
+  if (fromDirector) prompt.value = directionText(d)
+  const status = el('p', 'tip')
+  status.setAttribute('role', 'status')
+  let photo, x, y, revision = 0, busy = false
+  const paint = () => {
+    if (!photo || busy) return
+    context.drawImage(photo, 0, 0)
+    const rx = +width.value, ry = +height.value
+    const w = Math.round(rx * 1.2), h = Math.round(ry * 1.2)
+    const valid = x >= w && y >= h && x + w <= frame.width && y + h <= frame.height &&
+      ry >= rx && ry <= rx * 2 && h <= +top.value
+    context.beginPath()
+    context.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2)
+    context.lineWidth = Math.max(2, frame.width / 300)
+    context.strokeStyle = valid ? '#00e4ad' : '#ff463a'
+    context.stroke()
+    submit.disabled = !valid
+    crop.hidden = !valid
+    status.textContent = valid ? '' : '请调整位置和宽高，让整个头部落在画面内。'
+    if (!valid) return
+    crop.width = 2 * w
+    crop.height = 2 * h
+    crop.getContext('2d').drawImage(photo, x - w, y - h, 2 * w, 2 * h, 0, 0, 2 * w, 2 * h)
+  }
+  select.onchange = async () => {
+    const id = ++revision
+    photo?.close()
+    photo = null
+    frame.width = 0
+    crop.hidden = submit.disabled = true
+    try {
+      const bitmap = await createImageBitmap(photos[select.selectedIndex].blob)
+      if (id !== revision) return bitmap.close()
+      photo = bitmap
+      frame.width = bitmap.width
+      frame.height = bitmap.height
+      width.value = Math.round(Math.min(216, frame.width * .104))
+      height.value = Math.round(+width.value * 1.4)
+      x = Math.round(frame.width / 2)
+      y = Math.round(frame.height * .4)
+      paint()
+    } catch {
+      if (id === revision) status.textContent = '无法读取图片，请换一帧。'
+    }
+  }
+  frame.onclick = (e) => {
+    if (!photo || busy) return
+    const rect = frame.getBoundingClientRect()
+    x = Math.round((e.clientX - rect.left) * frame.width / rect.width)
+    y = Math.round((e.clientY - rect.top) * frame.height / rect.height)
+    paint()
+  }
+  width.oninput = height.oninput = top.oninput = paint
+  const submit = button('生成并检查静态设计稿', async () => {
+    const text = prompt.value.trim()
+    const settings = custom.selected()
+    const description = [text, ...settings.map(r => r.label + '：' + r.value)].filter(Boolean).join('\n')
+    if (!description || description.length > 2000 || severe(description)) throw Error('请填写场景，合计最多 2000 字。')
+    const regions = ['五官','表情','口形','发型'].filter(k =>
+      description.split(/[；，。\n]/).some(line => {
+        const value = line.split(k + '：')[1]?.trim()
+        return value && !/^(保留|原样|不变|不改|原片)/.test(value)
+      }))
+    const selected = photos[select.selectedIndex]
+    const voice = selected.originalId && assets('voice').find(v => v.originalId === selected.originalId && !v.synthetic)
+    const snapshot = renderSnapshot(d)
+    if (!photo || crop.hidden || busy) return
+    const controller = new AbortController()
+    const task = captureScope(() => controller.abort())
+    const lock = (value) => {
+      busy = value
+      custom.panel.inert = value
+      for (const field of [select, width, height, top, prompt]) field.disabled = value
+    }
+    lock(true)
+    body.querySelector('.error')?.remove()
+    status.textContent = '正在生成，关闭后已发出的请求仍可能计费。'
+    try {
+      const result = await fetch('/artip/api/images/scene', {
+        method: 'POST', credentials: 'omit', redirect: 'error', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', 'X-ArtIP-Consent': 'openai-scene-v2' },
+        body: JSON.stringify({ prompt: description, regions, top: +top.value, crop: crop.toDataURL().split(',')[1] }),
+      })
+      if (!result.ok) throw Error((await result.json()).error || '生成失败，请检查用量。')
+      const blob = await result.blob()
+      if (blob.type !== 'image/png' || !blob.size) throw Error('未收到有效图片。')
+      if (!task.valid()) {
+        if (token === sheetKey) staleData()
+        return
+      }
+      if (renderSnapshot(d) !== snapshot || recordMetadata(get(selected.id)) !== recordMetadata(selected)) staleData()
+      add('image', new File([blob], 'AI场景-' + Date.now() + '.png', { type: blob.type }), null, { voice: voice?.id })
+    } catch (err) {
+      if (token === sheetKey) error(err instanceof TypeError ? Error('连接中断，请先检查用量。') : err)
+    } finally {
+      task.finish()
+      lock(false)
+      status.textContent = ''
+    }
+  }, 'primary')
+  const sheetKey = show('静态造型设计', el('label', '', '选择原片提取的形象', select),
+    el('small', '', '点按脸部中心，调整椭圆覆盖发顶到下巴。每次生成请从原片选帧。'), frame,
+    el('div', 'split', el('label', '', '头部宽度', width), el('label', '', '头部高度', height)),
+    el('label', '', '成图中头部位置 · 从上到下', top), crop,
+    custom.panel, el('label', '', '补充场景要求', prompt),
+    el('p', 'tip', 'Sunburst 静态设计稿 · 通过上方设置指定五官、表情、口形或发型时允许重绘对应区域，可能改变相貌。生成和比例检查会把裁剪的头部参考、描述和生成图发给 OpenAI，分别按 API 用量计费。原视频与声音留在本机。保存前请核对人物与环境。'),
+    status, submit)
+  cleanup = () => { revision++; photo?.close() }
+  select.onchange()
+}
+
+function imageSheet() {
+  const prompt = el('textarea')
+  prompt.maxLength = 2000
+  prompt.rows = 4
+  prompt.spellcheck = false
+  prompt.placeholder = '例如，一只背着小邮包的水獭，水彩插画，浅色背景'
+  const model = el('select')
+  model.append(new Option('Sunburst · 细节刻画', 'sunburst'), new Option('Flare · 快速试稿', 'flare'))
+  const grant = consent('我同意将本次描述发送至 OpenAI，并使用 API 额度生成一张图片。')
+  const status = el('p', 'tip')
+  status.setAttribute('role', 'status')
+  const submit = button('生成并预览', async () => {
+    const text = prompt.value.trim()
+    if (!text || severe(text)) throw Error('请填写安全的图片描述。')
+    if (!grant.box.checked) throw Error('请先确认本次生图授权。')
+    const variant = model.value
+    const control = new AbortController()
+    const task = captureScope(() => control.abort())
+    grant.box.checked = false
+    prompt.disabled = model.disabled = grant.box.disabled = true
+    body.querySelector('.error')?.remove()
+    status.textContent = '正在生成…关闭将停止等待，已发出的请求仍可能计费。'
+    try {
+      const response = await fetch('/artip/api/images/' + variant, {
+        method: 'POST',
+        signal: control.signal,
+        credentials: 'omit',
+        redirect: 'error',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8', 'X-ArtIP-Consent': 'openai-image-v1' },
+        body: text,
+      })
+      if (!response.ok) throw Error((await response.json()).error || '生图失败，请检查用量。')
+      const blob = await response.blob()
+      if (blob.type !== 'image/png' || !blob.size) throw Error('未收到有效图片。')
+      if (!task.valid()) {
+        if (token === sheetKey) staleData()
+        return
+      }
+      const name = 'AI生成-' + variant + '-' + Date.now() + '.png'
+      add('image', new File([blob], name, { type: 'image/png' }))
+    } catch (err) {
+      if (token === sheetKey) error(err instanceof TypeError ? Error('生图连接中断，请先检查用量。') : err)
+    } finally {
+      task.finish()
+      status.textContent = ''
+      prompt.disabled = model.disabled = grant.box.disabled = false
+    }
+  }, 'primary')
+  const reset = () => { grant.box.checked = false }
+  prompt.oninput = model.onchange = reset
+  const sheetKey = show('AI 生成形象',
+    button('静态造型设计 · 从角色原片选帧', () => sceneSheet()),
+    el('label', '', 'GPT-Image-2.6', model),
+    el('label', '', '图片描述', prompt),
+    el('p', 'tip', '1024 × 1024 · 低画质试稿。仅发送文字，请勿填写私密信息。赠金额度用完后可能使用付费余额。'),
+    grant.node, status, submit)
+  prompt.focus()
+}
+
+function connection() {
+  const heading = el(
+    'div',
+    'policy',
+    el('b', '', '本机创作'),
+    el(
+      'p',
+      'meta',
+      androidApp
+        ? '内置普通话识别、中文配音与授权音色提取。语音和视频在手机处理，不需要账号、网络或付费视频服务。初次使用需要约 430 MB 可用空间解包模型。'
+        : '网页支持录音和本地剪辑。照片将保持静态，导入视频保留原来的口型和动作。',
+    ),
+  )
+  show(
+    '创作工具与隐私',
+    heading,
+    el(
+      'div',
+      'policy',
+      el('b', '', cloudAvailable ? 'DeepSeek 文案助手' : '本机文案'),
+      el(
+        'p',
+        'meta',
+        cloudAvailable
+          ? '仅在逐次授权后联网。服务有每日配额，离线或连接中断时仍可手动编辑。'
+          : offlineCopy,
+      ),
+    ),
+    button('隐私与用户协议', legal),
+    button('开源组件与许可', licenses),
+    ...(!androidApp ? [releaseNotice()] : []),
+  )
+}
+async function licenses() {
+  const key = show('开源组件与许可', el('p', 'meta', '正在读取随包许可…'))
+  let docs
+  try {
+    docs = await Promise.all(
+      ['NOTICE.txt', 'MPL.txt'].map(async (name) => {
+        const response = await fetch('/artip/' + name)
+        if (!response.ok) throw Error()
+        const text = await response.text()
+        if (!text.trim()) throw Error()
+        return text
+      }),
+    )
+  } catch {
+    if (key === token) body.replaceChildren(
+      el('p', 'error', '未能完整读取组件许可，请重新打开。'),
+      button('重新读取', licenses),
+    )
+    return
+  }
+  if (key !== token) return
+  const info = el('textarea')
+  info.value = docs.join('\n\n')
+  info.readOnly = true
+  info.rows = 14
+  info.setAttribute('aria-label', '组件来源与许可全文')
+  body.replaceChildren(
+    el(
+      'p',
+      'meta',
+      'Mediabunny · sherpa-onnx · Zipformer · MeloTTS · OpenVoice V2 · ONNX Runtime',
+    ),
+    info,
+  )
+}
+$('connect').onclick = $('webVoice').onclick = connection
+function cloudList() {
+  const root = $('cloudJobs')
+  root.replaceChildren()
+  for (const job of pendingFilms()) {
+    root.append(
+      el(
+        'div',
+        'card',
+        el('b', '', '旧版云任务'),
+        el(
+          'p',
+          'meta',
+          '编号 ' + job.id + ' · 可在原服务商账户查询，本版不会重新提交。',
+        ),
+        button(
+          '移除本机记录',
+          () =>
+            ask('移除记录', '不影响原服务商账户。', () => {
+              localStorage.setItem(
+                'artip-film',
+                JSON.stringify(pendingFilms().filter((j) => j.id !== job.id)),
+              )
+              close()
+              cloudList()
+            }),
+          'danger',
+        ),
+      ),
+    )
+  }
+}
+function pendingFilms() {
+  try {
+    const items = JSON.parse(localStorage.getItem('artip-film') || '[]')
+    return Array.isArray(items)
+      ? items.filter((j) => typeof j?.id === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+function startSpeech() {
+  if (!androidApp && !imageStudioAvailable) return connection()
+  const d = draft(), original = d.script
+  if (!current()) throw Error('请先在 IP 页建立角色，再为它配音。')
+  if (d.cuts) throw Error('请先退出分段剪辑，避免新配音与原片时间轴冲突。')
+  const spoken = speechInput(original), text = original.trim(), folded = foldSpeech(text)
+  if ([text, folded, spoken].some((s) => severe(s))) throw Error('文案包含高风险内容，请先修改。')
+  const hits = review(text)
+  // The existing review sheet points into the original draft. Do not let a
+  // new match in the width-folded text bypass that review.
+  if (folded !== text && review(folded).some((hit) => !hits.some((old) =>
+    old.start === hit.start && old.title === hit.title && old.word.length === hit.word.length)))
+    throw Error('转为半角后出现新增核对项，请把对应字母、数字或符号改为半角后重新复核。原稿已保留。')
+  // Expansion changes positions. If there is a new review item, show it
+  // against the actual wording only after the author chooses that wording.
+  if (spoken !== folded) {
+    const pending = hits.slice()
+    for (const hit of review(spoken)) {
+      const i = pending.findIndex((x) => x.title === hit.title && x.reason === hit.reason)
+      if (i < 0) throw Error('朗读时有新增核对项，请将时刻或百分数写成中文后复核。原稿已保留。')
+      pending.splice(i, 1)
+    }
+  }
+  const proceed = () => voiceSheet(d, original, spoken)
+  if (hits.length) return checkSheet(proceed)
+  proceed()
+}
+function foldSpeech(text) {
+  return text.replace(/[０-９Ａ-Ｚａ-ｚ％＋－．／]/gu,
+    (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+}
+// A colon alone could indicate a score, ratio or duration. Only spell a
+// clock with an explicit time cue, before percent expansion can split it.
+function speakClocks(text) {
+  const clock = /(北京时间|当地时间|凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|晚上|今早|今晚|明早|明晚)([ \t　]*(?:[:：][ \t　]*)?)([+-]?[0-9]+)[ \t　]*[:：][ \t　]*([0-9]*)/g
+  // Reject only partial time ranges. “到3号门” is a destination and
+  // “分享” is a verb, even when it immediately follows the minutes.
+  const incomplete = /^[ \t\r\n　]*(?:[:：%]|[.][0-9]|分(?!享|组|批|析|发|配|开|别)|秒(?!杀)|整(?!理|队|改)|点(?!赞|击|名|餐))/
+  const bareEnd = /^[ \t\r\n　]*(?:至|到|[-—+/]+)[ \t\r\n　]*(?:次日|翌日|当天|今天|明天|后天)?[ \t　]*[0-9]+[ \t　]*[:：]/
+  const bareStart = /[0-9][ \t　]*[:：][ \t　]*[0-9]+[ \t\r\n　]*(?:至|到|[-—+/]+)[ \t\r\n　]*(?:次日|翌日|当天|今天|明天|后天)?[ \t　]*$/
+  let cursor = 0
+  const digits = '零一二三四五六七八九'
+  const number = (n) => n < 10 ? digits[n] :
+    (n < 20 ? '' : digits[Math.floor(n / 10)]) + '十' + (n % 10 ? digits[n % 10] : '')
+  return text.replace(clock, (match, cue, gap, hour, minute, at) => {
+    const h = Number(hour), m = Number(minute)
+    const before = text.slice(cursor, at), after = text.slice(at + match.length)
+    cursor = at + match.length
+    if (!/^[0-9]{1,2}$/.test(hour) || h > 23 || minute.length !== 2 || m > 59 ||
+        incomplete.test(after) || bareEnd.test(after) || bareStart.test(before))
+      throw Error('时刻格式不明确，请按“上午9:05”填写，或用中文写出完整读法。原稿已保留。')
+    return cue + gap + (h === 2 ? '两' : number(h)) + '点' +
+      (m === 0 ? '整' : (m < 10 ? '零' : '') + number(m) + '分')
+  })
+}
+// The engine drops bare percent symbols. Preserve decimal digits, signs and
+// explicit zeroes. Ambiguous ranges and grouped numbers need written wording.
+function speakPercent(text) {
+  const invalid = () => { throw Error('百分数格式不明确，请用中文写出完整读法。原稿已保留。') }
+  const digits = '零一二三四五六七八九'
+  const out = text.replace(/([+-]?)([0-9]+)(?:\.([0-9]+))?[ \t　]*%/g,
+    (match, sign, whole, fraction, at) => {
+      const before = text.slice(0, at).trimEnd()
+      if (whole.length > 4 || /^0./.test(whole) ||
+          /[0-9.+%/-]$|[0-9]\s*[,，:：]$|百分之$/.test(before) ||
+          /^[0-9%]/.test(text.slice(at + match.length))) invalid()
+      let value = '', zero = false
+      for (let i = 0; i < whole.length; i++) {
+        const n = Number(whole[i]), pos = whole.length - i - 1
+        if (n === 0) { zero = true; continue }
+        if (zero) value += '零'
+        if (!(i === 0 && n === 1 && pos === 1)) value += digits[n]
+        value += ['', '十', '百', '千'][pos]
+        zero = false
+      }
+      if (!value) value = '零'
+      if (fraction) value += '点' + Array.from(fraction, (c) => digits[Number(c)]).join('')
+      if (value === '一百') value = '百'
+      return (sign === '-' ? '负' : sign === '+' ? '正' : '') + '百分之' + value
+    })
+  if (out.includes('%')) invalid()
+  if (out.length > 240) throw Error('时刻或百分数展开后超过 240 字，请分段配音。原稿已保留。')
+  return out
+}
+// Keep this transport alphabet aligned with SpeechInput.java. A valid string
+// can still contain a word or pronunciation absent from the voice dictionary.
+function speechInput(original) {
+  const text = original.replace(/^[ \t\r\n　]+|[ \t\r\n　]+$/g, '')
+  if (!text) throw Error('请先输入需要朗读的文案。')
+  if (text.length > 240)
+    throw Error('配音限 240 字，请按段落精简。原文已保留。')
+  if (/[【】]/u.test(text)) throw Error('请补全占位文字并移除占位括号。')
+  const spoken = foldSpeech(text)
+  // The verified frontend adds 呣 and 嗯. 噷 occurs only in 恶噷噷.
+  const missing = '兙兡嗧桛烪瓧瓰瓱瓼甅覅'
+  const word = /[\u4e00-\u9fa5A-Za-z0-9]/u
+  const marks = " \t\r\n　，。！？、；：…—·“”‘’（）《》〈〉「」『』,.!?;:'\"()-+%/"
+  for (let i = 0; i < spoken.length; i++) {
+    if (spoken.startsWith('恶噷噷', i) && (!i ||
+        (spoken[i - 1] !== '%' && marks.includes(spoken[i - 1])))) {
+      i += 2
+      continue
+    }
+    if (spoken[i] === '噷')
+      throw Error('原稿第 ' + (original.indexOf(text) + i + 1) + ' 个字符「噷」无法独立朗读。原稿已保留。')
+    if (marks.includes(spoken[i]) || (word.test(spoken[i]) && !missing.includes(spoken[i]))) continue
+    const at = original.indexOf(text) + i + 1
+    const character = String.fromCodePoint(spoken.codePointAt(i))
+    if (/\p{Script=Han}/u.test(character))
+      throw Error('原稿第 ' + at + ' 个字符「' + character + '」缺少当前朗读词典支持。原稿已保留，请改写后再试。')
+    const code = spoken.codePointAt(i).toString(16).toUpperCase().padStart(4, '0')
+    throw Error('朗读不支持原稿第 ' + at + ' 个字符（U+' + code + '），请改写后再试。')
+  }
+  if (!word.test(spoken)) throw Error('请在文案中输入汉字、英文字母或数字。')
+  return speakPercent(speakClocks(spoken))
+}
+// Each speech sheet owns its own cancellation and a snapshot of the editor
+// fields it reads or replaces. A committed library save may outlive the sheet.
+function watchSpeech(d, dispose) {
+  const key = token, role = active, page = tab
+  const { created, name, restored } = current() || {}
+  const { script, visual, speaker, seconds, cuts } = d
+  const controller = new AbortController()
+  const leave = () => {
+    if (token === key) close()
+  }
+  cancelSpeech = leave
+  window.addEventListener('pagehide', leave)
+  cleanup = () => {
+    cancelSpeech = null
+    window.removeEventListener('pagehide', leave)
+    controller.abort()
+    dispose?.()
+  }
+  const valid = (source, quiet = false) => {
+    if (key !== token || controller.signal.aborted) return false
+    const owner = current()
+    if (page !== tab || role !== active || owner?.kind !== 'role' || owner.created !== created ||
+        owner.name !== name || owner.restored !== restored ||
+        drafts.get(role) !== d || d.script !== script || d.visual !== visual ||
+        d.speaker !== speaker || d.seconds !== seconds || d.cuts !== cuts ||
+        (source && (source.role !== role || recordMetadata(get(source.id)) !== recordMetadata(source)))) {
+      if (!quiet) toast('角色、文案或素材已变化，请重新打开。')
+      return false
+    }
+    return true
+  }
+  return { role, signal: controller.signal, valid }
+}
+function voiceSheet(d, original, spoken) {
+  const text = original.trim()
+  if (drafts.get(active) !== d || d.cuts || original !== d.script || severe(text) || severe(spoken))
+    throw Error('文案已变化，请重新检查。')
+  const tone = el('select'),
+    consent = el('input')
+  consent.type = 'checkbox'
+  tone.id = 'voicePreset'
+  if (androidApp) tone.add(new Option('普通话女声', ''))
+  const voices = assets('voice').filter((v) => !v.synthetic)
+  for (const v of voices)
+    tone.add(new Option('提取音色 · ' + v.name, v.id))
+  if (!androidApp && !voices.length)
+    throw Error('请先在 IP 页从原视频提取 3 至 20 秒清晰的单人原声。')
+  if (!androidApp && voices.some(v => v.id === d.speaker)) tone.value = d.speaker
+  const rights = el(
+    'label',
+    'consent',
+    consent,
+    '确认这是本人或已明确授权合成的成年人声音，仅用于获准用途。',
+  )
+  const note = el('p', 'meta')
+  function changed() {
+    consent.checked = false
+    rights.hidden = !tone.value
+    note.textContent = tone.value
+      ? '使用 3 至 20 秒单人清晰录音，避开音乐和噪声。仅在本机临时提取音色。'
+      : '可在 IP 页导入授权录音，或从视频提取 3 至 20 秒单人声音。'
+  }
+  tone.onchange = changed
+  changed()
+  const pace = el('select')
+  for (const [speed, label] of [
+    [1, '自然 · 1.0 倍'],
+    [0.9, '舒缓 · 0.9 倍'],
+    [1.15, '轻快 · 1.15 倍'],
+    [1.3, '紧凑 · 1.3 倍'],
+  ])
+    pace.add(new Option(label, speed))
+  const status = el(
+    'p',
+    'meta',
+    (spoken !== text ? '上方是实际朗读用字。请核对时刻、百分数和全角字符，原稿保留。' : '') +
+      (/(^|[^a-z])ai(?![a-z])/i.test(spoken) ? '独立的 AI 按两个英文字母读，不区分大小写。' : '') +
+      (androidApp ? '仅在手机上运行。首次使用需要解包模型，请保持页面打开。'
+        : '本机实验功能 · 自动识别原声并朗读新稿，每段最多 160 字。请试听音色与读音。'),
+  )
+  status.role = 'status'
+  show(
+    '离线配音',
+    el('label', '', '配音音色 · AI 合成', tone),
+    note,
+    rights,
+    el('p', 'copy', spoken),
+    ...(androidApp ? [el('label', '', '朗读语速', pace)] : []),
+    status,
+  )
+  const job = watchSpeech(d)
+  const create = button(
+    '生成试听',
+    async () => {
+      if (!job.valid()) return
+      if (tone.value && !consent.checked) throw Error('请先确认音色使用授权。')
+      const choice = !tone.value ? '' : voices.find((v) => v.id === tone.value)
+      if (tone.value && !choice) throw Error('所选声音不可用。')
+      if (choice && (text.length > 160 || spoken.length > 160))
+        throw Error('角色音色原稿和实际朗读每段均限 160 字，请分段朗读。')
+      const label = tone.selectedOptions[0].text
+      const owner = current()
+      let reference = null
+      const approval = (task) => ({
+        owner, inputs: choice ? [choice] : [], reference, signal: task.signal,
+        valid: () => task.valid(choice, true) && (!choice || consent.checked && tone.value === choice.id),
+      })
+      tone.disabled = consent.disabled = true
+      status.textContent = androidApp ? '正在手机上生成语音…' : '正在本机识别原声、提取音色并朗读…'
+      pace.disabled = true
+      let reporting = true, unwatch
+      try {
+        const { speak, reviewVoice } = await import('/artip/speech.js')
+        if (!job.valid(choice)) return
+        if (choice) {
+          await requireRecording(choice.blob)
+          reference = { id: choice.id, created: choice.created, sha256: await recordingDigest(choice.blob) }
+          const policy = get(toneKey(reference.sha256))
+          if (policy) reference.policyVersion = policy.version
+          checkTone(reference, policy)
+          unwatch = watchTone(reference, job.signal, () => {
+            if (job.valid(choice, true)) {
+              close()
+              toast('音色使用设置已变化，本次配音已停止。')
+            }
+          })
+          await verifyApproval(approval(job))
+          if (!job.valid(choice)) return
+        }
+        const { samples, rate, seconds } = await speak(
+          spoken,
+          +pace.value,
+          job.signal,
+          choice,
+          (percent) => {
+            if (!reporting || !job.valid(choice)) return
+            const next = choice ? '，正在处理音色并准备试听…' : '，正在准备试听…'
+            status.textContent = '朗读批次进度 ' + percent + '%' + (percent === 100 ? next : '')
+          },
+          choice ? () => verifyApproval(approval(job)) : undefined,
+        )
+        reporting = false
+        if (!job.valid(choice)) return
+        if (choice) {
+          await verifyApproval(approval(job))
+          if (!job.valid(choice)) return
+        }
+        const blob = wave(samples, rate, 1, true)
+        const url = URL.createObjectURL(blob)
+        const a = media('voice', url)
+        // Keep exports on the app path that rechecks role and recording.
+        a.controlsList?.add('nodownload', 'noremoteplayback')
+        const check = el('p', 'meta', '正在本机核对这份配音，可先试听…')
+        check.role = 'status'
+        const previewKey = show(
+          '试听配音',
+          el(
+            'p',
+            'model',
+            label +
+              ' · ' +
+              seconds.toFixed(2) +
+              ' 秒 · ' +
+              rate / 1000 +
+              ' kHz',
+          ),
+          a,
+          el('p', 'copy', spoken),
+          check,
+        )
+        const preview = watchSpeech(d, () => {
+          a.pause()
+          URL.revokeObjectURL(url)
+        })
+        const stopPreview = () => {
+          if (previewKey === token) {
+            close()
+            toast('音色使用设置或素材已变化，已关闭本次试听。')
+          }
+        }
+        watchTone(reference, preview.signal, stopPreview, a)
+        // The player, comparison, library and export all use this one WAV.
+        // No decision about pronunciation or identity can follow from ASR.
+        const inRange = seconds >= 1 && seconds <= 60
+        let report
+        if (inRange) {
+          try {
+            report = await reviewVoice(blob, spoken, preview.signal)
+          } catch {
+            // Keep a usable ordinary narration when readback itself fails.
+            // No transcript, raw engine error or previous result is reused.
+          }
+        }
+        if (!preview.valid(choice) || !approval(preview).valid()) return
+        if (choice) {
+          try { await verifyApproval(approval(preview)) } catch { return stopPreview() }
+          if (!preview.valid(choice)) return
+        }
+        const diff = report?.differences
+        const changed = diff?.distance > 0
+        if (diff?.status === 'ok' && diff.distance === 0) {
+          check.textContent = '整理后的朗读稿与转写一致。读音、数字和停顿仍需回听。'
+        } else if (changed) {
+          check.className = 'riskNote'
+          check.textContent = '朗读稿与转写有差异。识别也可能出错，请结合配音核对。'
+          body.append(el('p', 'copy', '本机转写 · ' + report.heard))
+          if (diff.status === 'ambiguous') {
+            body.append(el('p', 'meta', '重复或相似的文字无法唯一定位，请回听全文。'))
+          } else {
+            body.append(speechReview(diff, async (at) => {
+              if (!preview.valid(choice) || !approval(preview).valid()) return
+              if (reference) {
+                try { await verifyToneUse(reference) } catch { return stopPreview() }
+                if (!preview.valid(choice)) return
+              }
+              a.currentTime = at
+              try {
+                await a.play()
+              } catch {
+                if (preview.valid(choice, true)) toast('请使用上方播放器回听。')
+              }
+            }))
+          }
+        } else {
+          check.className = 'riskNote'
+          check.textContent = (inRange ? '未能完成本机转写核对。' : '仅核对 1 至 60 秒的配音，本段未转写。') +
+            '请直接回听，核对读音和文案。'
+        }
+        body.append(el('p', 'meta', 'WAV 会标明 AI 合成配音。替换声音不会改变人物口型。'))
+        const longer = seconds > +d.seconds
+        if (seconds <= 60) {
+          if (longer)
+            body.append(
+              el(
+                'p',
+                'riskNote',
+                '配音比当前时长长。采用时将成片时长设为 ' +
+                  Math.ceil(seconds) +
+                  ' 秒，请确保画面足够长。',
+              ),
+            )
+          body.append(
+            button(
+              (changed ? '仍' : '') + (longer ? '采用并调整时长' : '采用配音'),
+              async () => {
+                if (!preview.valid(choice)) return
+                const item = {
+                  id: uid(),
+                  role: preview.role,
+                  kind: 'voice',
+                  synthetic: true,
+                  script: text,
+                  origin: {
+                    name: owner.name, created: owner.created, reference,
+                  },
+                  name:
+                    'AI 配音 · ' +
+                    text.slice(0, 16).replace(/[\\/:*?"<>|\n]/g, '') +
+                    '.wav',
+                  created: Date.now(),
+                  blob,
+                }
+                const approved = approval(preview)
+                try {
+                  await save(item, undefined, approved)
+                } catch (err) {
+                  if (preview.valid(undefined, true)) throw err
+                  if (previewKey === token) close()
+                  return
+                }
+                if (!approved.valid() || get(item.id)?.role !== preview.role) {
+                  if (previewKey === token) close()
+                  return
+                }
+                d.speaker = item.id
+                if (longer) d.seconds = String(Math.ceil(seconds))
+                close()
+                creation()
+                setStage(1)
+                toast('配音已保存至该角色的声音库')
+              },
+              'primary',
+            ),
+          )
+        } else
+          body.append(
+            el(
+              'p',
+              'riskNote',
+              '配音超过 60 秒，请缩短文案后重新生成。可先导出 WAV。',
+            ),
+          )
+        body.append(
+          button('重选音色和语速', () => {
+            if (preview.valid()) voiceSheet(d, original, spoken)
+          }),
+          button(changed ? '仍导出 WAV' : '导出 WAV', async () => {
+            if (!preview.valid(choice)) return
+            const verify = () => verifyApproval(approval(preview))
+            await verify()
+            if (!preview.valid(choice)) return
+            const a = download(url, 'ArtIP-AI配音-' + Date.now() + '.wav')
+            a.verifyExport = verify
+            if (reference) a.verifyPart = () => verifyToneUse(reference)
+            body.append(a)
+            a.click()
+            a.remove()
+          }),
+        )
+      } catch (err) {
+        if (job.valid()) {
+          status.textContent = '未保存配音'
+          throw err
+        }
+      } finally {
+        unwatch?.()
+        reporting = false
+        tone.disabled = consent.disabled = pace.disabled = false
+      }
+    },
+    'primary',
+  )
+  body.append(create)
+}
+function speechReview({ status, items }, replay) {
+  if (status === 'too-long')
+    return el('p', 'meta', '文字太长，未逐字对照。每段最多可对照 2000 字。')
+  if (status === 'ambiguous')
+    return el('p', 'meta', '原稿与转写有差异，无法唯一定位。请结合原声核对全文。')
+  if (!items.length)
+    return el('p', 'meta', '整理后的原稿与转写一致。发音和停顿仍需回听。')
+
+  const labels = { missing: '转写缺字', extra: '转写多字', changed: '用字不同' }
+  const line = (name, { before, text, after }) => {
+    const chars = Array.from(text)
+    const value = !text ? '〔无〕' : !text.trim() ? '〔空格〕'
+      : chars.length <= 40 ? text : chars.slice(0, 20).join('') + '…' + chars.slice(-19).join('')
+    return el('div', '', el('small', '', name),
+      el('span', '', before, el('mark', '', value), after))
+  }
+  const source = replay ? '朗读稿' : '原稿'
+  const hints = replay
+    ? (items.some(x => Number.isFinite(x.at))
+        ? '回听从差异附近开始，缺字时从前文附近开始。'
+        : '时间信息不足，请用上方播放器回听。')
+    : '仅对照文字。识别也会出错，请结合原声判断。'
+  const panel = el('details', 'word-review',
+    el('summary', '', source + '与转写有 ' + items.length + ' 处差异'),
+    el('p', 'meta', hints))
+  panel.open = items.length <= 4
+  const limit = 20
+  for (const { kind, draft, heard, at } of items.slice(0, limit)) {
+    const row = el('section', '', el('strong', '', labels[kind]),
+      line(source, draft), line('转写', heard))
+    if (replay && Number.isFinite(at))
+      row.append(button('从 ' + at.toFixed(2) + ' 秒回听', () => replay(at), 'replay'))
+    panel.append(row)
+  }
+  if (items.length > limit)
+    panel.append(el('small', '', '这里只列出前 20 处，完整转写见上方。'))
+  return panel
+}
+
+async function matchSource() {
+  const d = draft(), source = get(d.visual), script = d.script.trim()
+  if (source?.kind !== 'video' || source.role !== active) throw Error('请选择一段视频')
+  if (!script) throw Error('请先填写口播文案')
+  show('核对原片台词',
+    el('p', 'meta', '正在本机识别原声，关闭可取消。'))
+  const job = watchSpeech(d)
+  let report
+  try {
+    const { soundForRecognition } = await import('/artip/render.js')
+    const { compareSpeech } = await import('/artip/speech.js')
+    if (!job.valid(source)) return
+    const sound = await soundForRecognition(source, job.signal)
+    if (!job.valid(source)) return
+    report = await compareSpeech(sound, script, job.signal)
+  } catch (e) {
+    if (job.valid(source)) body.replaceChildren(el('p', 'error', e.message))
+    return
+  }
+  if (!job.valid(source)) return
+  const { rows, cuts, heard, counting, continuous } = report
+  const found = rows.filter((r) => !r.issue).length
+  const player = media('video', src(source))
+  player.className = 'extract'
+  show('核对原片台词',
+    el('strong', '', androidApp ? '可定位 ' + found + ' / ' + rows.length + ' 句' : '原声与文案对照 · 仅核对文字'),
+    el('p', 'tip', counting
+      ? '原声主要是重复数数。可以提取形象和声音，但无法用这些口型直接讲解新文案。'
+      : !androidApp
+        ? '请回放原片核对发音和口型。转写不含逐字时间码，不会自动切片。'
+      : !continuous
+        ? '原句有重叠或顺序不同。可逐句回看，不会自动拼接。'
+        : cuts.length
+          ? '找到对应台词。时间为估算值，请回看嘴型与动作。'
+          : '缺少能直接使用的原句。换音轨会保留原片的口型。'),
+    player,
+    el('small', 'meta', '本机识别结果，可能有错字'),
+    el('p', 'meta', heard))
+  if (report.differences) body.append(speechReview(report.differences))
+  let stopAt = null
+  player.ontimeupdate = () => {
+    if (stopAt !== null && player.currentTime >= stopAt) {
+      stopAt = null
+      player.pause()
+    }
+  }
+  const review = watchSpeech(d, () => { player.ontimeupdate = null })
+  for (const row of rows) {
+    if (row.issue) {
+      body.append(el('p', 'tip', row.line, el('small', 'meta', ' · ' + row.issue)))
+      continue
+    }
+    const stamp = (row.start / 30).toFixed(2) + ' – ' +
+      (row.end / 30).toFixed(2) + ' 秒'
+    body.append(button(el('span', '', row.line, el('small', '', '回看 ' + stamp)),
+      async () => {
+        if (!review.valid(source)) return
+        player.currentTime = row.start / 30
+        stopAt = row.end / 30
+        player.scrollIntoView({ block: 'nearest' })
+        try { await player.play() } catch (e) {
+          if (review.valid(source)) throw e
+        }
+      }, 'quick'))
+  }
+  if (cuts.length) body.append(button('检查原声剪辑时间轴', () => {
+    if (review.valid(source)) cutSheet(cuts, source)
+  }, 'primary'))
+  body.append(button('返回创作', close))
+}
+on($('matchSource'), matchSource)
+
+function transcriptSheet() {
+  if (!androidApp && !imageStudioAvailable) return connection()
+  const d = draft(),
+    sources = [...assets('video'), ...assets('voice')]
+  if (!sources.length) return pickMovie()
+  const field = el('select')
+  for (const x of sources)
+    field.add(
+      new Option((x.kind === 'video' ? '视频 · ' : '音频 · ') + x.name, x.id),
+    )
+  if (sources.some((x) => x.id === d.visual)) field.value = d.visual
+  const status = el(
+    'p',
+    'meta',
+    '支持 1 至 60 秒普通话，声音仅在本机处理。核对后再应用，不会覆盖原片。',
+  )
+  show('提取口播文案', el('label', '', '选择素材', field), status)
+  const job = watchSpeech(d)
+  body.append(
+    button(
+      '开始离线转写',
+      async () => {
+        if (!job.valid()) return
+        field.disabled = true
+        status.textContent = '正在解码音轨并识别普通话…'
+        try {
+          const source = sources.find((x) => x.id === field.value)
+          if (!source) throw Error('所选素材已变化，请重新打开。')
+          const { soundForRecognition } = await import('/artip/render.js')
+          const { recognize, subtitles } = await import('/artip/speech.js')
+          if (!job.valid(source)) return
+          const pcm = await soundForRecognition(source, job.signal)
+          if (!job.valid(source)) return
+          const cuts = await recognize(pcm, job.signal)
+          if (!job.valid(source)) return
+          const timed = cuts.length > 0 && cuts.every((c, i) =>
+            Number.isSafeInteger(c.start) && Number.isSafeInteger(c.end) &&
+            c.start === (i ? cuts[i - 1].end : 0) && c.end > c.start &&
+            c.end <= Math.floor(pcm.duration * 30 + 0.001))
+          const original = cuts.map((c) => c.text).join('\n')
+          const lines = el('textarea')
+          lines.value = original
+          lines.rows = 6
+          lines.maxLength = 2000
+          const audio = media('voice', src(source))
+          show(
+            '校对口播文案',
+            el(
+              'p',
+              'model',
+              (timed ? '识别完成 · ' + cuts.length + ' 段 · ' : '仅识别文字 · ') +
+                pcm.duration.toFixed(2) +
+                ' 秒',
+            ),
+            audio,
+            lines,
+            el(
+              'p',
+              'meta',
+              timed
+                ? '时间为估算值，请对照声音核对文字和分段。改稿后可用作新文案，恢复识别原文才可使用原时间码。'
+                : '缺少可靠时间码，仅可校对并采用文字。采用文案不会更换画面或音轨。',
+            ),
+          )
+          let link
+          const review = watchSpeech(d, () => {
+            audio.pause()
+            if (link) URL.revokeObjectURL(link)
+          })
+          body.append(
+            button(
+              '用作新文案',
+              () => {
+                if (!review.valid(source)) return
+                const val = lines.value.trim()
+                if (!val || val.length > 2000)
+                  throw Error('请保留 1 至 2000 字')
+                if (d.cuts && val !== d.script)
+                  throw Error('请先退出分段剪辑，避免新文案沿用原片时间码。')
+                writeText(val)
+                close()
+                creation()
+                setStage(0)
+              },
+              'primary',
+            ),
+          )
+          if (!timed) return
+          const checkedCuts = () => {
+            if (lines.value !== original) throw Error('文案已修改，不能沿用原时间码。')
+            return cuts
+          }
+          const actions = []
+          if (source.kind === 'video')
+            actions.push(
+              button('按时间轴剪原片', () => {
+                if (review.valid(source)) cutSheet(checkedCuts(), source)
+              }),
+            )
+          actions.push(
+            button('导出 SRT 字幕', () => {
+              if (!review.valid(source)) return
+              const srt = subtitles(checkedCuts())
+              if (link) URL.revokeObjectURL(link)
+              link = URL.createObjectURL(
+                new Blob([srt], { type: 'text/plain' }),
+              )
+              const a = download(link, 'ArtIP-' + Date.now() + '.srt')
+              body.append(a)
+              a.click()
+              a.remove()
+            }),
+          )
+          lines.oninput = () => {
+            for (const action of actions) action.disabled = lines.value !== original
+          }
+          body.append(...actions)
+        } catch (err) {
+          if (job.valid()) {
+            status.textContent = '转写未完成，原文件未改动。'
+            throw err
+          }
+        } finally {
+          field.disabled = false
+        }
+      },
+      'primary',
+    ),
+  )
+}
+on($('speech'), startSpeech)
+on($('dub'), startSpeech)
+on($('transcribe'), transcriptSheet)
+$('localVoice').hidden = !androidApp && !imageStudioAvailable
+$('transcribe').hidden = !androidApp && !imageStudioAvailable
+$('dub').hidden = !androidApp && !imageStudioAvailable
+$('webVoice').hidden = androidApp || imageStudioAvailable
+
+function draw() {
+  $('nick').textContent = $('userName').textContent =
+    get('account')?.name || '本机用户'
+  $('visitor').textContent =
+    all('role').length + ' 个角色 · ' + all('job').length + ' 个作品'
+  if (tab === 'ip') ipPage()
+  if (tab === 'create') creation()
+  if (tab === 'create') setStage(stage, false)
+  if (tab === 'works') {
+    works()
+    cloudList()
+  }
+}
+function go(next) {
+  if (blocked) return
+  if (next !== tab) cancelSpeech?.()
+  document.querySelectorAll('video,audio').forEach((m) => m.pause())
+  for (const b of document.querySelectorAll('[data-tab]')) {
+    const yes = b.dataset.tab === next
+    $(b.dataset.tab).hidden = !yes
+    if (yes) b.setAttribute('aria-current', 'page')
+    else b.removeAttribute('aria-current')
+  }
+  if (next === 'create') stage = 0
+  tab = next
+  draw()
+  scrollTo(0, 0)
+}
+document
+  .querySelectorAll('[data-tab]')
+  .forEach((b) => (b.onclick = () => go(b.dataset.tab)))
+$('newRole').onclick = () => roleForm()
+$('rename').onclick = () => roleForm(true)
+$('start').onclick = () => (current() ? go('create') : roleForm())
+$('account').onclick = $('settings').onclick = settings
+$('addSource').onclick = () => go('ip')
+$('link').onclick = linkForm
+$('shoot').onclick = () => withRole(() => shoot().catch(error))
+// Refuse an oversized paste as a whole, before the browser silently clips its tail.
+for (const id of fields) {
+  const field = $(id)
+  if (!(field.maxLength > 0)) continue
+  field.addEventListener('paste', e => {
+    const incoming = e.clipboardData?.getData('text/plain')?.replace(/\r\n?/g, '\n')
+    if (incoming && field.value.length - (field.selectionEnd - field.selectionStart) + incoming.length > field.maxLength) {
+      e.preventDefault()
+      toast('超过此栏上限 ' + field.maxLength + '，未粘贴任何内容，原稿已保留。')
+    }
+  })
+}
+on($('generate'), runRender)
+$('filter').onchange = works
+$('order').onchange = () => {
+  ascending = $('order').value === 'role'
+  works()
+}
+on($('refresh'), async () => {
+  await load()
+  draw()
+  toast('已刷新本机作品')
+})
+on($('backup'), prepareBackup)
+$('update').onclick = () => {
+  show(
+    '版本更新',
+    el('p', '', 'ArtIP · ' + version),
+    el('p', 'meta', '请先保存草稿，重新载入将刷新当前页面。'),
+    releaseNotice(),
+    button('重新载入', () => location.reload(), 'primary'),
+    button('开源组件与许可', licenses),
+  )
+}
+$('contact').onclick = () => {
+  const a = el('a', 'primary', '写邮件')
+  a.href = 'mailto:' + email
+  show(
+    '联系我们',
+    el('p', '', email),
+    a,
+    button('复制邮箱', async () => {
+      await navigator.clipboard.writeText(email)
+      close()
+      toast('邮箱已复制')
+    }),
+  )
+}
+document.addEventListener('focusin', (e) => {
+  if (e.target.matches('input,textarea,select'))
+    setTimeout(() => {
+      if (e.target === document.activeElement)
+        e.target.scrollIntoView({ block: 'center' })
+    }, 300)
+})
+// Do not seed withdrawn assets, even on a fresh installation.
+try {
+  await dbOpen()
+  await load()
+  go('ip')
+} catch {
+  blocked = true
+  $('offline').hidden = false
+  $('offline').textContent =
+    '无法访问浏览器本机存储。请允许网站存储，退出隐私浏览并重新加载。'
+  document.querySelectorAll('button').forEach((b) => (b.disabled = true))
+}

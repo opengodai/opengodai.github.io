@@ -1,0 +1,1336 @@
+import { provenance } from './policy.js'
+import {
+  Input,
+  BlobSource,
+  ALL_FORMATS,
+  CanvasSink,
+  Output,
+  Mp4OutputFormat,
+  BufferTarget,
+  CanvasSource,
+  AudioBufferSource,
+  EncodedAudioPacketSource,
+  EncodedPacketSink,
+  NullTarget,
+  AudioBufferSink,
+  canEncodeVideo,
+  canEncodeAudio,
+} from './mediabunny.js'
+
+const fps = 30,
+  audioRate = 192000,
+  videoRate = 12000000,
+  maxWave = 96 * 1024 * 1024
+function open(blob) {
+  return new Input({ source: new BlobSource(blob), formats: ALL_FORMATS })
+}
+
+async function movieTag(input) {
+  return (await input.getMetadataTags()).raw?.AIGC
+}
+
+// Match the mdta tag written by render(). An AI-assisted movie may have a
+// recorded soundtrack, but its tag alone cannot establish the original voice.
+async function markedMovie(input) {
+  const tag = await movieTag(input)
+  if (typeof tag !== 'string') return false
+  try { return JSON.parse(tag)?.AIGC?.Label === '1' }
+  catch { return false }
+}
+export async function markedMP4(blob) {
+  const input = open(blob)
+  try { return await markedMovie(input) }
+  finally { input.dispose() }
+}
+
+// Store the attribution in the PNG itself so a download, reimport or legacy
+// backup retains it without depending on a mutable library or draft flag.
+function pngCRC(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let i = 0; i < 8; i++)
+      crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+function invalidPNG() {
+  throw Error('PNG 结构或生成合成标识异常，请核对原片后重新提取。')
+}
+
+// Read chunk boundaries and a bounded metadata value. Leave pixel decoding
+// to the browser and skip IDAT by length, even if it contains the word AIGC.
+async function pngTag(blob, signal) {
+  const header = new DataView(await blob.slice(0, 8).arrayBuffer())
+  if (header.byteLength !== 8 || header.getUint32(0) !== 0x89504e47 ||
+      header.getUint32(4) !== 0x0d0a1a0a) return
+  let at = 8, tag, pixels = false
+  const ascii = new TextDecoder('latin1')
+  for (let i = 0; i < 4096 && at + 12 <= blob.size; i++) {
+    signal?.throwIfAborted()
+    const head = new Uint8Array(await blob.slice(at, at + 13).arrayBuffer())
+    const n = new DataView(head.buffer).getUint32(0)
+    const type = ascii.decode(head.subarray(4, 8))
+    const end = at + n + 12
+    if (n > 0x7fffffff || end > blob.size || (i === 0) !== (type === 'IHDR')) invalidPNG()
+    if (type === 'IHDR' && n !== 13) invalidPNG()
+    if (type === 'IDAT') pixels = true
+    if (type === 'IEND') {
+      if (!pixels || n || end !== blob.size || new DataView(head.buffer).getUint32(8) !== 0xae426082)
+        invalidPNG()
+      return tag
+    }
+    if (['iTXt', 'tEXt', 'zTXt'].includes(type) && n >= 4 &&
+        ascii.decode(head.subarray(8, 12)) === 'AIGC' && (n === 4 || head[12] === 0)) {
+      // ArtIP emits an uncompressed, language-neutral iTXt. Never inflate
+      // external metadata or discard an ambiguous source as a plain still.
+      if (tag !== undefined || n > 4096 || type === 'zTXt') invalidPNG()
+      const data = new Uint8Array(await blob.slice(at + 4, end).arrayBuffer())
+      const start = type === 'iTXt' ? 13 : 9
+      if (n + 4 <= start || data.subarray(8, start).some((v) => v !== 0) ||
+          pngCRC(data.subarray(0, n + 4)) !== new DataView(data.buffer).getUint32(n + 4))
+        invalidPNG()
+      try {
+        tag = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(start, n + 4))
+        if (JSON.parse(tag)?.AIGC?.Label !== '1') invalidPNG()
+      } catch { invalidPNG() }
+    }
+    at = end
+  }
+  invalidPNG()
+}
+export async function markedPNG(blob, signal) {
+  return (await pngTag(blob, signal)) !== undefined
+}
+export async function framePNG(png, movie) {
+  if (!(await markedMP4(movie))) return png
+  // A new local identifier avoids copying arbitrary third-party text into
+  // the still. Insert after IHDR, preserving every byte of the image data.
+  const tag = provenance()
+  const payload = new TextEncoder().encode('iTXtAIGC\0\0\0\0\0' + tag)
+  const chunk = new Uint8Array(payload.length + 8)
+  const view = new DataView(chunk.buffer)
+  view.setUint32(0, payload.length - 4)
+  chunk.set(payload, 4)
+  view.setUint32(payload.length + 4, pngCRC(payload))
+  const result = new Blob([png.slice(0, 33), chunk, png.slice(33)], { type: 'image/png' })
+  if (await pngTag(result) !== tag) invalidPNG()
+  return result
+}
+const markedTrack = '视频带有生成合成标识，无法核对原声来源。请另选录音或使用无声画面。'
+
+// Only new masters from wave() have this exact layout. Bound reads to the
+// header and the trailing LIST/INFO/ICMT, never scan the PCM for a marker.
+async function verifyMasterTag(master, pcmBytes, tag) {
+  const end = 44 + pcmBytes
+  if (!(master instanceof Blob) || master.type !== 'audio/wav' ||
+      master.size < end || master.size > maxWave || master.size - end > 4096)
+    throw Error('无损母带不完整，未保存。')
+  const header = new DataView(await master.slice(0, 44).arrayBuffer())
+  const ascii = new TextDecoder('latin1')
+  const magic = ascii.decode(header)
+  if (!magic.startsWith('RIFF') || !magic.startsWith('WAVEfmt ', 8) ||
+      !magic.startsWith('data', 36) || header.getUint32(4, true) + 8 !== master.size ||
+      header.getUint32(40, true) !== pcmBytes)
+    throw Error('无损母带结构异常，未保存。')
+  if (tag === undefined && master.size === end) return
+  if (tag !== undefined && master.size >= end + 20) {
+    const tail = new Uint8Array(await master.slice(end).arrayBuffer())
+    const sizes = new DataView(tail.buffer)
+    const chunks = ascii.decode(tail.subarray(0, 16))
+    const expected = new TextEncoder().encode(tag + '\0')
+    if (chunks.startsWith('LIST') && chunks.startsWith('INFOICMT', 8) &&
+        sizes.getUint32(4, true) === tail.length - 8 &&
+        sizes.getUint32(16, true) === expected.length &&
+        tail.length === 20 + expected.length + expected.length % 2 &&
+        tail[tail.length - 1] === 0 && expected.every((byte, i) => tail[20 + i] === byte))
+      return
+  }
+  throw Error('无损母带的生成合成标识与本次导出不符，未保存。')
+}
+
+// Leave room for the header and generation tag before allocating the mix.
+function checkMix(length, rate, channels) {
+  if (!Number.isSafeInteger(length) || length < 1 ||
+      !Number.isSafeInteger(rate) || rate < 3000 || rate > 384000 ||
+      !Number.isSafeInteger(channels) || channels < 1 || channels > 32)
+    throw Error('音轨采样率、声道数或长度异常，未保存。')
+  if (length * channels * 4 > maxWave - 4096)
+    throw Error('无损母带过大，请缩短时长或更换音轨。')
+}
+
+// The WAVE demuxer caps a truncated data chunk to the last available frame.
+// Validate the original RIFF boundaries before a shorter recording can be used.
+async function checkWave(blob, signal) {
+  signal.throwIfAborted()
+  const read = async (at, n) => {
+    const view = new DataView(await blob.slice(at, at + n).arrayBuffer())
+    signal.throwIfAborted()
+    return view
+  }
+  const head = await read(0, 12)
+  if (head.byteLength < 12 || head.getUint32(0) !== 0x52494646 || head.getUint32(8) !== 0x57415645)
+    return
+  const invalid = () => { throw Error('WAV 录音不完整，请使用完整的原文件。') }
+  const declared = head.getUint32(4, true)
+  const end = declared === 0xffffffff ? blob.size : declared + 8
+  if (end !== blob.size) invalid()
+  let align, data = false
+  for (let at = 12, count = 0; at < end; count++) {
+    if (count >= 1024 || at + 8 > end) invalid()
+    const chunk = await read(at, 8)
+    const id = chunk.getUint32(0)
+    let n = chunk.getUint32(4, true)
+    at += 8
+    if (id === 0x64617461 && n === 0xffffffff && declared === 0xffffffff) n = end - at
+    if (n > end - at) invalid()
+    if (id === 0x666d7420) {
+      if (align || n < 16) invalid()
+      const fmt = await read(at, 16)
+      const format = fmt.getUint16(0, true)
+      const channels = fmt.getUint16(2, true), bits = fmt.getUint16(14, true)
+      align = fmt.getUint16(12, true)
+      if (!align || !channels) invalid()
+      if ([1, 3, 6, 7, 0xfffe].includes(format) &&
+          (!bits || bits % 8 || align !== channels * (bits / 8))) invalid()
+    } else if (id === 0x64617461) {
+      if (!align || data || !n || n % align) invalid()
+      data = true
+    }
+    at += n
+    if (at < end) at += n & 1
+  }
+  if (!data) invalid()
+}
+
+// Interrupt pending reads even before the first buffer. Rendering owns several
+// inputs and already closes them together in its own cancellation handler.
+async function readSound(blob, signal, run) {
+  await checkWave(blob, signal)
+  signal.throwIfAborted()
+  const input = open(blob)
+  let closed = false
+  function close() {
+    if (closed) return
+    closed = true
+    input.dispose()
+  }
+  signal.addEventListener('abort', close, { once: true })
+  try {
+    const result = await run(input)
+    signal.throwIfAborted()
+    return result
+  } catch (error) {
+    signal.throwIfAborted()
+    throw error
+  } finally {
+    signal.removeEventListener('abort', close)
+    close()
+  }
+}
+
+function discontinuity() {
+  throw Error('音轨时间不连续或采样不完整，请检查原文件。')
+}
+
+// RFC 6716 section 3.1. Count samples from the Opus packet itself. A
+// container's duration can include a missing packet or a shorter final edit.
+function opusSamples(data) {
+  if (!data?.length) discontinuity()
+  const config = data[0] >> 3, code = data[0] & 3
+  const count = code === 3 ? data[1] & 63 : code === 0 ? 1 : 2
+  const frame = config < 12 ? [480, 960, 1920, 2880][config & 3]
+    : config < 16 ? 480 << (config & 1) : 120 << (config & 3)
+  if (!count || count * frame > 5760) discontinuity()
+  return frame * count
+}
+
+// Check original packet starts before the decoder can normalize them. For
+// AAC only use a known single access-unit LC clock with an explicit config.
+async function packetClock(track, codec) {
+  if (codec !== 'aac' && codec !== 'opus') return
+  const config = await track.getDecoderConfig()
+  const desc = config?.description
+  const head = ArrayBuffer.isView(desc)
+    ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength) : new Uint8Array(desc)
+  if (codec === 'opus') {
+    if (head.length < 19 || String.fromCharCode(...head.subarray(0, 8)) !== 'OpusHead')
+      discontinuity()
+    return { rate: 48000, skip: head[10] + head[11] * 256, samples: opusSamples }
+  }
+  if (config?.codec !== 'mp4a.40.2' || head.length < 2 || (head[0] >> 3) !== 2) return
+  const index = ((head[0] & 7) << 1) | (head[1] >> 7)
+  const rate = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+  ][index]
+  if (!rate || rate !== config.sampleRate) return
+  return { rate, samples: () => (head[1] & 4) ? 960 : 1024 }
+}
+
+async function checkPacketClock(track, clock, from, until, signal, first) {
+  if (!clock) return
+  const { rate, samples } = clock
+  const resolution = await track.getTimeResolution()
+  if (!Number.isFinite(resolution) || resolution <= 0) discontinuity()
+  const sink = new EncodedPacketSink(track)
+  // A timestamp seek returns the last of any packets that share a start.
+  // Read from the first physical packet when history reaches the beginning.
+  const initial = from <= first ? await sink.getFirstPacket() : await sink.getPacket(from)
+  if (!initial || !Number.isFinite(initial.timestamp)) discontinuity()
+  // WebM may round each timestamp to a millisecond. Measure against one
+  // fixed origin, so rounding cannot accumulate into a drift allowance.
+  const tolerance = resolution >= rate ? 0 : Math.ceil(rate / resolution)
+  let expected = 0
+  for await (const p of sink.packets(initial)) {
+    signal.throwIfAborted()
+    if (p.timestamp >= until) break
+    const pos = Math.round((p.timestamp - initial.timestamp) * rate)
+    if (!Number.isSafeInteger(pos) || Math.abs(pos - expected) > tolerance) discontinuity()
+    expected += samples(p.data)
+  }
+  signal.throwIfAborted()
+  if (!expected || Math.round((until - initial.timestamp) * rate) > expected + tolerance)
+    discontinuity()
+}
+
+// Only trust gapless metadata from recognized, bounded layouts. Never trim
+// by looking for quiet samples. Unknown layouts keep their track duration.
+function mp3Samples(bytes, rate, first, end) {
+  const b = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (b.byteLength < 200) return
+  let p = 0
+  if (bytes[0] === 73 && bytes[1] === 68 && bytes[2] === 51) {
+    for (const v of bytes.subarray(6, 10)) {
+      if (v > 127) return
+      p = p * 128 + v
+    }
+    p += 10
+  }
+  // MPEG-1 Layer III. Require a counted Xing/Info header and the same
+  // priming value used by the demuxer. Other MPEG versions are untouched.
+  if (p + 180 > bytes.length || bytes[p] !== 255 || bytes[p + 1] !== 251) return
+  p += 4 + (bytes[p + 3] >> 6 === 3 ? 17 : 32)
+  if (![0x58696e67, 0x496e666f].includes(b.getUint32(p)) || b.getUint32(p + 4) !== 15) return
+  const coded = b.getUint32(p + 8) * 1152
+  p += 120
+  if (!['LAME', 'Lavc', 'Lavf'].includes(String.fromCharCode(...bytes.subarray(p, p + 4)))) return
+  const delay = b.getUint16(p + 21) >> 4, pad = b.getUint16(p + 22) & 4095
+  if (-Math.round(first * rate) !== delay + 529 || pad < 529 ||
+      Math.round((end - first) * rate) !== coded || coded <= delay + pad) return
+  return coded - delay - pad
+}
+
+// RFC 7845 sections 4.3-4.5. Only the same logical stream's final page
+// ending at EOF, with a valid checksum and the actual last packet.
+function oggSamples(head, bytes, packet, clock, end) {
+  if (head.length < 47 || !head.subarray(0, 6).every((v, i) => v === [79,103,103,83,0,2][i]) ||
+      head[26] !== 1 || String.fromCharCode(...head.subarray(28, 36)) !== 'OpusHead' ||
+      head[38] + head[39] * 256 !== clock.skip) return
+  const b = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  for (let p = bytes.length - 27; p >= 0; p--) {
+    if (bytes[p] !== 79 || b.getUint32(p) !== 0x4f676753 || b.getUint16(p + 4) !== 4 ||
+        !head.subarray(14, 18).every((v, i) => bytes[p + 14 + i] === v)) continue
+    const count = bytes[p + 26]
+    let size = 27 + count, last = 0
+    if (!count || p + size > bytes.length || bytes[p + size - 1] === 255) continue
+    for (let j = 0; j < count; j++) {
+      const n = bytes[p + 27 + j]
+      last = j && bytes[p + 26 + j] === 255 ? last + n : n
+      size += n
+    }
+    if (p + size !== bytes.length || last !== packet.length ||
+        !packet.every((v, i) => bytes[bytes.length - last + i] === v)) continue
+    let crc = 0
+    for (let i = p; i < bytes.length; i++) {
+      if (i < p + 22 || i >= p + 26) crc ^= bytes[i] << 24
+      for (let j = 0; j < 8; j++) crc = crc << 1 ^ (crc < 0 ? 0x04c11db7 : 0)
+    }
+    if ((crc >>> 0) !== b.getUint32(p + 22, true)) return
+    const samples = Number(b.getBigUint64(p + 6, true)) - clock.skip
+    const discard = Math.round(end * clock.rate) - samples
+    if (samples > 0 && discard > 0 && discard <= clock.samples(packet)) return samples
+    return
+  }
+}
+
+// A simple unlaced WebM BlockGroup with one Block followed by a signed
+// DiscardPadding. Reject ambiguous matches. Match payload, not file suffix.
+function webmPadding(bytes, packet, id, duration) {
+  function size(i) {
+    const lead = bytes[i]
+    if (lead & 128) return [i + 1, lead & 127]
+    if (lead & 64) return [i + 2, (lead & 63) * 256 + bytes[i + 1]]
+    return []
+  }
+  let trim
+  for (let i = 0; i + packet.length + 12 <= bytes.length; i++) {
+    if (bytes[i] !== 0xa0) continue
+    const [at, length] = size(i + 1)
+    if (bytes[at] !== 0xa1 || at + length > bytes.length) continue
+    const [begin, block] = size(at + 1)
+    if (block !== packet.length + 4 || bytes[begin] !== id + 128 || bytes[begin + 3] & 6) continue
+    let p = begin + block
+    if (bytes[p] === 0x9b) {
+      const [at, width] = size(p + 1)
+      if (!(width >= 1 && width <= 4) || at + width > bytes.length) continue
+      let ticks = 0
+      for (let j = 0; j < width; j++) ticks = ticks * 256 + bytes[at + j]
+      if (ticks !== duration) continue
+      p = at + width
+    }
+    if (bytes[p] !== 0x75 || bytes[p + 1] !== 0xa2) continue
+    const [start, n] = size(p + 2)
+    if (!(n >= 1 && n <= 8) || start + n !== at + length || bytes[start] & 128 ||
+        !packet.every((v, j) => v === bytes[begin + 4 + j])) continue
+    if (trim !== undefined) return
+    let ns = 0
+    for (let j = 0; j < n; j++) ns = ns * 256 + bytes[start + j]
+    trim = Math.round(ns * 48000 / 1e9)
+  }
+  return trim
+}
+
+async function recordingEnd(input, blob, range, signal) {
+  const { track, codec, clock, first, start, end } = range
+  if (codec !== 'mp3' && codec !== 'opus') return end
+  const type = (await input.getFormat()).name
+  const read = async (from, to) => {
+    const bytes = new Uint8Array(await blob.slice(from, to).arrayBuffer())
+    signal.throwIfAborted()
+    return bytes
+  }
+  if (codec === 'mp3' && type === 'MP3' && first < 0) {
+    const rate = await track.getSampleRate()
+    const n = mp3Samples(await read(0, 65536), rate, first, end)
+    if (n) return n / rate
+  }
+  if (codec !== 'opus' || !['WebM', 'Ogg'].includes(type)) return end
+  const last = await new EncodedPacketSink(track).getPacket(Infinity)
+  if (!last || last.byteLength > 65536) return end
+  const tail = await read(-65536)
+  if (type === 'Ogg' && Math.abs(start) < 1e-9) {
+    const n = oggSamples(await read(0, 47), tail, last.data, clock, end)
+    if (n) return n / clock.rate
+  }
+  if (type === 'WebM') {
+    const resolution = await track.getTimeResolution()
+    const trim = webmPadding(tail, last.data, track.id, Math.round(last.duration * resolution))
+    const tick = clock.rate / resolution
+    // Every Opus packet occupies an integer multiple of 120 samples. A
+    // millisecond clock rounds individual boundaries by less than half that.
+    if (tick > 0 && tick < 60 && trim > 0 && trim < clock.samples(last.data)) {
+      const lastStart = Math.round((last.timestamp - first) * clock.rate / 120) * 120
+      const n = lastStart + clock.samples(last.data) - trim - clock.skip
+      const difference = Math.round((end - start) * clock.rate) - n
+      if (n > 0 && difference > 0 && difference <= 2 * tick) return start + n / clock.rate
+    }
+  }
+  return end
+}
+
+async function soundRange(input, signal, recording) {
+  signal.throwIfAborted()
+  const track = await input.getPrimaryAudioTrack()
+  if (!track) throw Error('没有可用的音轨，请明确选择无声或添加录音。')
+  const first = await track.getFirstTimestamp()
+  const end = await track.computeDuration()
+  const codec = await track.getCodec()
+  const clock = await packetClock(track, codec)
+  // Opus pre-skip is decoded once, even on a coarse WebM time base.
+  const start = codec === 'opus' ? first + clock.skip / clock.rate : Math.max(0, first)
+  signal.throwIfAborted()
+  if (!Number.isFinite(start) || !Number.isFinite(first) || !Number.isFinite(end) || end <= start)
+    discontinuity()
+  const range = { track, first, start, end, codec, clock }
+  if (recording) range.end = await recordingEnd(input, recording, range, signal)
+  signal.throwIfAborted()
+  return range
+}
+
+async function decodeSound(input, origin, seconds, signal, encode = true, cut, range) {
+  const { track, first, start, end, codec, clock } = range ?? await soundRange(input, signal)
+  signal.throwIfAborted()
+  // Movie audio stays on the video clock. Only the parts before or after
+  // the declared audio span may be padded, never a missing decoded packet.
+  if (origin === null) origin = start
+  if (!Number.isFinite(origin) || !Number.isFinite(seconds) || seconds <= 0 ||
+      origin >= end || origin + seconds <= start) discontinuity()
+  const sink = new AudioBufferSink(track)
+  // Decode codec history for a cut, without delivering it as a leading pause.
+  const from = codec === 'aac' || codec === 'opus' ? Math.max(first, origin - .1) : origin
+  await checkPacketClock(track, clock, from, Math.min(end, origin + seconds), signal, first)
+  let sound, cursor, limit, sample
+  for await (const { timestamp, buffer } of sink.buffers(from, origin + seconds)) {
+    signal.throwIfAborted()
+    const { numberOfChannels, sampleRate, length } = buffer
+    if (!sound) {
+      // Round on the final sample grid, even for fractional-frame cuts.
+      const offset = cut ? cut.from * sampleRate / fps : 0
+      sample = t => Math.round((t - origin) * sampleRate + offset) - Math.round(offset)
+      const size = cut ? Math.round(cut.to * sampleRate / fps) - Math.round(offset)
+        : Math.round(sampleRate * seconds)
+      checkMix(size, sampleRate, numberOfChannels)
+      cursor = Math.max(0, sample(start))
+      limit = Math.min(size, sample(end))
+      if (!Number.isSafeInteger(cursor) || !Number.isSafeInteger(limit) || cursor >= limit)
+        discontinuity()
+      sound = new AudioBuffer({ length: size, sampleRate, numberOfChannels })
+    }
+    if (sound.sampleRate !== sampleRate || sound.numberOfChannels !== numberOfChannels)
+      throw Error('音轨中途变更了采样率或声道数，未保存。')
+    const pos = sample(timestamp)
+    if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(length) || length < 1 ||
+        !Number.isSafeInteger(pos + length)) discontinuity()
+    const left = Math.max(0, pos, sample(start))
+    const right = Math.min(limit, pos + length)
+    if (right <= left) continue
+    if (left !== cursor) discontinuity()
+    for (let c = 0; c < numberOfChannels; c++) {
+      const data = buffer.getChannelData(c).subarray(left - pos, right - pos)
+      if (data.length !== right - left) discontinuity()
+      for (let i = 0; i < data.length; i++)
+        if (!Number.isFinite(data[i])) throw Error('音轨含有无效采样，未保存。')
+      sound.copyToChannel(data, c, left)
+    }
+    cursor = right
+  }
+  signal.throwIfAborted()
+  if (!sound || cursor !== limit) discontinuity()
+  if (encode && !(await aacMode(sound.numberOfChannels))) throw Error(noAAC)
+  return sound
+}
+
+export async function soundForRecognition(item, signal) {
+  return readSound(item.blob, signal, async input => {
+    const visual = item.kind === 'video' ? await input.getPrimaryVideoTrack() : null
+    const range = await soundRange(input, signal, visual ? null : item.blob)
+    const origin = visual ? await visual.getFirstTimestamp() : range.start
+    const length = (visual ? await visual.computeDuration() : range.end) - origin
+    if (!Number.isFinite(length) || length < 1 || length > 60.001)
+      throw Error('转写支持 1 至 60 秒的素材，请先截取需要的段落。')
+    return decodeSound(input, origin, length, signal, false, undefined, range)
+  })
+}
+
+async function voiceTrack(blob, seconds, signal) {
+  await checkWave(blob, signal)
+  const mix = new OfflineAudioContext(2, Math.round(48000 * seconds), 48000)
+  const src = mix.createBufferSource()
+  const data = await blob.arrayBuffer()
+  signal.throwIfAborted()
+  src.buffer = await mix.decodeAudioData(data)
+  signal.throwIfAborted()
+  if (src.buffer.duration > seconds + 0.001)
+    throw Error('配音比成片长，请修改时长或重新配音。')
+  const gain = mix.createGain()
+  let peak = 0
+  for (let i = 0; i < src.buffer.numberOfChannels; i++) {
+    for (const v of src.buffer.getChannelData(i)) {
+      if (!Number.isFinite(v)) throw Error('配音含有无效采样，未保存。')
+      peak = Math.max(peak, Math.abs(v))
+    }
+  }
+  gain.gain.value = Math.min(6, 0.85 / Math.max(peak, 0.001))
+  src.connect(gain)
+  gain.connect(mix.destination)
+  src.start()
+  return mix.startRendering()
+}
+
+// Check the complete mix, not each individual cut. A selected pause or one
+// silent channel is valid. Do not stop scanning after finding the first signal.
+function hasSound(buffer, start = 0, end = buffer.length) {
+  let heard = false
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const samples = buffer.getChannelData(channel)
+    for (let i = start; i < end; i++) {
+      if (!Number.isFinite(samples[i])) throw Error('音轨含有无效采样，未保存。')
+      if (samples[i] !== 0) heard = true
+    }
+  }
+  return heard
+}
+
+// The delivery track is AAC-LC on a 48 kHz clock. Keep the original WAV
+// unchanged, even when the platform's implicit resampler would flush fewer
+// than the needed samples.
+const aacRate = 48000, aacPacket = 1024
+const noAAC = '此浏览器不支持所需的 AAC 编码。请换用支持的设备，或自行选择无声。'
+// Ask about the configuration the encoder will really receive. Prefer a
+// constant rate. Either way encodeAAC() judges what the encoder delivers.
+async function aacMode(channels) {
+  for (const bitrateMode of ['constant', 'variable'])
+    if (await canEncodeAudio('aac', {
+      sampleRate: aacRate, numberOfChannels: channels, bitrate: audioRate, bitrateMode,
+    })) return bitrateMode
+}
+
+async function encodeAAC(sound, frames, signal) {
+  const length = frames * (aacRate / fps)
+  const bitrateMode = await aacMode(sound.numberOfChannels)
+  signal.throwIfAborted()
+  if (!bitrateMode) throw Error(noAAC)
+  if (sound.sampleRate !== aacRate) {
+    const mix = new OfflineAudioContext(sound.numberOfChannels, length, aacRate)
+    const source = mix.createBufferSource()
+    source.buffer = sound
+    source.connect(mix.destination)
+    source.start()
+    sound = await mix.startRendering()
+    signal.throwIfAborted()
+  }
+  if (sound.length !== length || sound.sampleRate !== aacRate)
+    throw Error('音轨采样时长不符，未保存。')
+
+  const channels = sound.numberOfChannels
+  const audio = aacTimeline(await aacPackets(sound, bitrateMode, signal), length, channels)
+  // Platform encoders need not hold a constant rate. They spend fewer bits
+  // on quiet or simple sound and more on dense sound, so the mean of one
+  // film also depends on its content. A film that reaches the rate shows
+  // that the encoder honours it. Otherwise measure the same configuration
+  // on noise, which no encoder can describe in few bits.
+  if (!aacReaches(audio) && !aacReaches(aacTimeline(
+    await aacPackets(aacProbe(channels), bitrateMode, signal), aacRate, channels)))
+    throw Error('本机音频编码未达到 192 kbps，未保存。')
+  return audio
+}
+
+// One second of independent noise in every channel, the same on every run.
+function aacProbe(channels) {
+  const sound = new AudioBuffer({ length: aacRate, sampleRate: aacRate, numberOfChannels: channels })
+  let seed = 1
+  for (let c = 0; c < channels; c++) {
+    const data = sound.getChannelData(c)
+    for (let i = 0, y = 0; i < data.length; i++) {
+      seed = Math.imul(seed, 1664525) + 1013904223 | 0
+      data[i] = y += .2 * (seed / 2 ** 31 - y)
+    }
+  }
+  return sound
+}
+
+// Capture one sound through the device encoder, including the encoder
+// flush. The discard target stores no media. At 192 kbps a minute of
+// encoded data is about 1.44 MB.
+async function aacPackets(sound, bitrateMode, signal) {
+  const packets = []
+  const encoder = new AudioBufferSource({
+    codec: 'aac', bitrate: audioRate, bitrateMode,
+    onEncodedPacket(packet, meta) { packets.push({ packet, meta }) },
+  })
+  const stage = new Output({
+    format: new Mp4OutputFormat({ fastStart: false }), target: new NullTarget(),
+  })
+  stage.addAudioTrack(encoder)
+  let cancellation
+  const cancel = () => { cancellation ??= stage.cancel().catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    await stage.start()
+    signal.throwIfAborted()
+    await encoder.add(sound)
+    signal.throwIfAborted()
+    encoder.close()
+    await stage.finalize()
+    signal.throwIfAborted()
+  } catch (err) {
+    cancel()
+    await cancellation
+    signal.throwIfAborted()
+    throw err
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+  return packets
+}
+
+// Never assume a fixed AAC encoder delay across devices. The encoder
+// wrapper measures it and starts the first packet that far before zero, so
+// the MP4 edit list presents the first source sample at time zero. A start
+// at zero means the delay could not be measured.
+function aacTimeline(packets, length, channels) {
+  const config = packets[0]?.meta?.decoderConfig
+  const desc = config?.description
+  const head = ArrayBuffer.isView(desc)
+    ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength) : new Uint8Array(desc)
+  // AudioSpecificConfig: AAC-LC, 48 kHz, this channel layout, 1024 samples
+  // in every access unit and no dependence on a core coder.
+  if (config?.codec !== 'mp4a.40.2' || config.sampleRate !== aacRate ||
+      config.numberOfChannels !== channels || head.length < 2 ||
+      head[0] !== 0x11 || head[1] >> 7 !== 1 ||
+      [0, 1, 2, 3, 4, 5, 6, 8][(head[1] >> 3) & 15] !== channels || head[1] & 6)
+    throw Error('AAC 音频起始信息异常，未保存。')
+  const skip = -Math.round(packets[0].packet.timestamp * aacRate)
+  if (!Number.isSafeInteger(skip) || skip < aacPacket || skip > 4 * aacPacket)
+    throw Error('无法确认本机 AAC 编码的起始延迟，未保存。')
+  const kept = []
+  let pos = -skip, sourceBytes = 0, sourcePackets = 0
+  for (const [i, entry] of packets.entries()) {
+    const p = entry.packet
+    // One raw_data_block holds at most 6144 bits for each channel.
+    if (Math.round(p.timestamp * aacRate) !== pos ||
+        Math.round(p.duration * aacRate) !== aacPacket ||
+        !p.byteLength || p.byteLength > 768 * channels ||
+        (i && entry.meta?.decoderConfig))
+      throw Error('AAC 音轨时间或格式不连续，未保存。')
+    // Packets from the encoder flush that begin at or after the end hold
+    // nothing of the source.
+    if (pos < length) {
+      // Shorten only the last packet's presentation. Keep its encoded
+      // payload and the negative start that signals the encoder delay.
+      kept.push(pos + aacPacket > length
+        ? { ...entry, packet: p.clone({ duration: (length - pos) / aacRate }) } : entry)
+      // A packet that ends by time zero holds only the encoder's priming.
+      if (pos + aacPacket > 0) {
+        sourceBytes += p.byteLength
+        sourcePackets++
+      }
+    }
+    pos += aacPacket
+  }
+  if (pos < length) throw Error('AAC 音轨未覆盖成片结尾，未保存。')
+  if (packets.length - kept.length > 16)
+    throw Error('AAC 音轨结尾多出过多数据，未保存。')
+  return {
+    packets: kept, length, skip, padding: kept.length * aacPacket - skip - length,
+    sourceBytes, sourcePackets,
+  }
+}
+
+// Judge the packets that carry source sound. An encoder may fill its
+// priming packets or leave them nearly empty, and neither says what it
+// spends on sound. The mean may fall five percent short of 192 kbps, the
+// lower bound of the delivery check. The size limit of a packet bounds it
+// from above.
+const aacReaches = ({ sourceBytes, sourcePackets }) =>
+  sourceBytes * 8 * aacRate * 20 >= audioRate * sourcePackets * aacPacket * 19
+
+async function writeAAC(track, audio, signal) {
+  for (const { packet, meta } of audio.packets) {
+    signal.throwIfAborted()
+    await track.add(packet, meta)
+  }
+  track.close()
+}
+
+async function verifyAudio(track, audio, signal) {
+  if (!track || await track.getCodec() !== 'aac')
+    throw Error('成片缺少所选的 AAC 音轨，未保存。')
+  const { packets, length, skip, padding } = audio
+  let index = 0
+  for await (const packet of new EncodedPacketSink(track).packets()) {
+    signal.throwIfAborted()
+    const expected = packets[index++]?.packet
+    if (!expected || Math.round(packet.timestamp * aacRate) !== Math.round(expected.timestamp * aacRate) ||
+        Math.round(packet.duration * aacRate) !== Math.round(expected.duration * aacRate) ||
+        packet.byteLength !== expected.byteLength ||
+        !packet.data.every((value, i) => value === expected.data[i]))
+      throw Error('成片音频包或时间信息不一致，未保存。')
+  }
+  if (index !== packets.length || Math.round(await track.computeDuration() * aacRate) !== length)
+    throw Error('成片音轨时长不符，未保存。')
+  if (!(await track.canDecode()))
+    throw Error('此设备无法解码并回读成片的 AAC 音轨，未保存。')
+  signal.throwIfAborted()
+  // Some decoders expose the encoder delay and the whole last packet. Only
+  // credit sound inside the requested presentation, and allow just the
+  // known codec padding.
+  let covered = 0, heard = false
+  for await (const { timestamp, buffer } of new AudioBufferSink(track).buffers()) {
+    signal.throwIfAborted()
+    const start = Math.round(timestamp * aacRate), end = start + buffer.length
+    if (buffer.sampleRate !== aacRate || !Number.isSafeInteger(start) ||
+        (covered ? start !== covered : start < -skip || start > 0) || end > length + padding)
+      throw Error('成片音轨时间不连续或长度异常，未保存。')
+    if (hasSound(buffer, Math.max(0, -start), Math.min(buffer.length, length - start))) heard = true
+    covered = end
+  }
+  if (covered < length) throw Error('成片音轨不完整，未保存。')
+  if (!heard) throw Error('成片回读时未检测到声音，未保存。')
+}
+
+function interleave(pcm, signal) {
+  const channels = pcm.numberOfChannels
+  if (channels === 1) return pcm.getChannelData(0)
+  const samples = new Float32Array(pcm.length * channels)
+  for (let i = 0; i < channels; i++) {
+    signal.throwIfAborted()
+    const data = pcm.getChannelData(i)
+    for (let j = 0; j < pcm.length; j++) samples[j * channels + i] = data[j]
+  }
+  return samples
+}
+
+export async function extractWave(file, begin, length, signal, wave) {
+  return readSound(file, signal, async input => {
+    if (await markedMovie(input)) throw Error(markedTrack)
+    signal.throwIfAborted()
+    const video = await input.getPrimaryVideoTrack()
+    if (!video) throw Error('缺少视频轨道')
+    const range = await soundRange(input, signal)
+    const offset = (await video.getFirstTimestamp()) + begin
+    if (offset + length > range.end + 0.05)
+      throw Error('声音比选择的范围短，请调整起点或时长')
+    const pcm = await decodeSound(input, offset, length, signal, false, undefined, range)
+    signal.throwIfAborted()
+    return wave(interleave(pcm, signal), pcm.sampleRate, pcm.numberOfChannels)
+  })
+}
+function segments(cuts, script, count, font) {
+  if (!cuts) return null
+  const rows = script.split('\n')
+  if (
+    !Array.isArray(cuts) ||
+    cuts.length !== rows.length ||
+    !cuts.length ||
+    cuts.length > 150
+  )
+    throw Error('字幕段落与片段数不一致')
+  let last = 0,
+    total = 0
+  const items = cuts.map(({ start, end }, i) => {
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < last ||
+      end <= start ||
+      (!rows[i].trim() && !(font === 'off' && cuts.length === 1))
+    )
+      throw Error('请核对字幕时间范围和内容')
+    last = end
+    const from = total
+    total += end - start
+    return { start, end, from, to: total, text: rows[i].trim() }
+  })
+  if (total !== count || count < 30 || count > 1800)
+    throw Error('片段与成片长度不一致，请重新导入字幕')
+  return items
+}
+async function cutAudio(movie, origin, timeline, count, signal) {
+  const range = await soundRange(movie, signal)
+  let result
+  for (const c of timeline) {
+    const audio = await decodeSound(
+      movie,
+      origin + c.start / fps,
+      (c.end - c.start) / fps,
+      signal,
+      true,
+      c,
+      range,
+    )
+    const { sampleRate, numberOfChannels } = audio
+    if (!result) {
+      const length = Math.round(count * sampleRate / fps)
+      checkMix(length, sampleRate, numberOfChannels)
+      result = new AudioBuffer({ length, sampleRate, numberOfChannels })
+    }
+    if (sampleRate !== result.sampleRate || numberOfChannels !== result.numberOfChannels)
+      throw Error('片段的音轨采样率或声道数不一致，未保存。')
+    for (let i = 0; i < numberOfChannels; i++)
+      result.copyToChannel(
+        audio.getChannelData(i),
+        i,
+        Math.round((c.from * sampleRate) / fps),
+      )
+  }
+  return result
+}
+function makeCaptions(script, ctx, width, seconds, sound, font, place, cuts) {
+  if (!cuts) return captions(script, ctx, width, seconds, sound, font, place)
+  const painters = cuts.map((c) =>
+    captions(c.text, ctx, width, (c.to - c.from) / fps, null, font, place),
+  )
+  return (t) => {
+    const i = cuts.findIndex((c) => Math.round(t * fps) < c.to)
+    painters[i](t - cuts[i].from / fps)
+  }
+}
+// A single clock: users play the verified WAV. The MP4 supplies pictures
+// only. Read a small window, never decoded canvases for the whole movie.
+export async function reviewFrames(job, canvas, player, signal, fail) {
+  signal.throwIfAborted()
+  const count = Math.round(Number(job.recipe?.seconds) * fps)
+  const check = (ok) => {
+    if (!ok) throw Error('画面与母带不匹配，已停止回看。')
+  }
+  check(Number.isInteger(count) && count >= fps && count <= 60 * fps)
+  const input = open(job.blob)
+  const ahead = 3
+  let current, animation
+  const stop = () => {
+    cancelAnimationFrame(animation)
+    const old = current
+    current = null
+    input.dispose()
+    old?.frames.return().catch(() => {})
+  }
+  signal.addEventListener('abort', stop, { once: true })
+  try {
+    const video = await input.getPrimaryVideoTrack()
+    check(video)
+    const width = await video.getDisplayWidth(), height = await video.getDisplayHeight()
+    check((width === 1920 && height === 1080) || (width === 1080 && height === 1920))
+    const stats = await video.computePacketStats()
+    check(stats.packetCount === count && Math.abs(stats.averagePacketRate - fps) <= .01 &&
+      Math.abs(await video.getFirstTimestamp()) <= .00001 &&
+      Math.abs(await video.computeDuration() - count / fps) <= .00001)
+    const tag = await movieTag(input)
+    check(tag === undefined || (typeof tag === 'string' && await markedMovie(input)))
+    const data = new DataView(await job.master.slice(0, 44).arrayBuffer())
+    await verifyMasterTag(job.master, data.getUint32(40, true), tag).catch(() => check(false))
+    signal.throwIfAborted()
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d', { alpha: false })
+    check(ctx)
+    const target = () => Math.min(count - 1, Math.floor(player.currentTime * fps))
+    const paint = (index, picture) => {
+      ctx.drawImage(picture, 0, 0)
+      canvas.dataset.frame = String(index)
+    }
+    const fill = async (run) => {
+      if (run.reading) return
+      run.reading = true
+      try {
+        while (run === current && run.queue.length < ahead && run.next < count) {
+          const { value } = await run.frames.next()
+          if (run !== current) return
+          check(value && value.canvas.width === width && value.canvas.height === height &&
+            Math.abs(value.timestamp - run.next / fps) <= .00001)
+          run.queue.push({ index: run.next++, picture: value.canvas })
+        }
+        if (run === current && run.next === count) await run.frames.return()
+      } catch (err) {
+        if (run === current) throw err
+      } finally {
+        run.reading = false
+      }
+    }
+    const tick = () => {
+      cancelAnimationFrame(animation)
+      const run = current
+      if (!run || player.seeking) return
+      const wanted = target()
+      // Seeking may start while another seek is still decoding.
+      if (wanted < run.shown) return seek()
+      while (run.queue.length && run.queue[0].index <= wanted) {
+        const { index, picture } = run.queue.shift()
+        paint(index, picture)
+        run.shown = index
+      }
+      if (wanted - run.shown > 1)
+        return fail(Error('画面解码跟不上声音，已停止同步回看。'))
+      if (run.next < count) fill(run).catch(fail)
+      if (!player.paused || wanted > run.shown) animation = requestAnimationFrame(tick)
+    }
+    const reset = async () => {
+      const next = target()
+      const times = Array.from({ length: count - next }, (_, i) => (next + i + .5) / fps)
+      const run = {
+        frames: new CanvasSink(video, { poolSize: ahead }).canvasesAtTimestamps(times),
+        next, shown: next - 1, queue: [],
+      }
+      current = run
+      await fill(run)
+      if (current === run) tick()
+    }
+    const discard = () => {
+      cancelAnimationFrame(animation)
+      const old = current
+      current = null
+      old?.frames.return().catch(() => {})
+    }
+    const seek = () => {
+      discard()
+      if (!signal.aborted) reset().catch(fail)
+    }
+    await reset()
+    signal.throwIfAborted()
+    player.addEventListener('seeking', discard, { signal })
+    player.addEventListener('seeked', seek, { signal })
+    for (const event of ['playing', 'pause', 'ended'])
+      player.addEventListener(event, tick, { signal })
+  } catch (err) {
+    if (!signal.aborted) {
+      signal.removeEventListener('abort', stop)
+      stop()
+    }
+    throw err
+  }
+}
+
+export async function preview(visual, d) {
+  const portrait = d.orientation === 'portrait'
+  const canvas = document.createElement('canvas')
+  const w = (canvas.width = portrait ? 1080 : 1920),
+    h = (canvas.height = portrait ? 1920 : 1080)
+  const ctx = canvas.getContext('2d')
+  let input, picture
+  try {
+    if (visual.kind === 'video') {
+      input = open(visual.blob)
+      const video = await input.getPrimaryVideoTrack()
+      const frame = await new CanvasSink(video).getCanvas(
+        (await video.getFirstTimestamp()) +
+          ((d.cuts?.[0]?.start || 0) + 0.5) / fps,
+      )
+      picture = frame?.canvas
+    } else picture = await createImageBitmap(visual.blob)
+    if (!picture) throw Error('无法读取首帧')
+    const scale = Math.min(w / picture.width, h / picture.height),
+      pw = scale * picture.width,
+      ph = scale * picture.height
+    ctx.fillStyle = '#171522'
+    ctx.fillRect(0, 0, w, h)
+    ctx.drawImage(picture, (w - pw) / 2, (h - ph) / 2, pw, ph)
+    ctx.font = 'bold 56px sans-serif'
+    ctx.textAlign = 'center'
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = 10
+    ctx.strokeStyle = '#090914'
+    makeCaptions(
+      d.script.trim(),
+      ctx,
+      w,
+      +d.seconds,
+      null,
+      d.font,
+      d.place,
+      segments(d.cuts, d.script.trim(), Math.round(+d.seconds * fps), d.font),
+    )(0)
+    return canvas
+  } finally {
+    input?.dispose()
+    picture?.close?.()
+  }
+}
+
+// Weight subtitle boundaries by voiced 20 ms windows. This is an estimate, not speech recognition.
+function captions(text, ctx, width, seconds, sound, font, place) {
+  if (font === 'off') return () => {}
+
+  const lines = []
+  let line = ''
+  for (const char of text) {
+    if (char === '\n' || ctx.measureText(line + char).width > width * 0.87) {
+      if (line.trim()) lines.push(line.trim())
+      line = ''
+    }
+    if (char !== '\n') line += char
+  }
+  if (line.trim()) lines.push(line.trim())
+  const pages = []
+  for (let i = 0; i < lines.length; i += 2) pages.push(lines.slice(i, i + 2))
+  if (pages.length > Math.max(1, seconds * 2))
+    throw Error('文案过长，请增加时长或精简字幕。')
+  const ticks = Math.ceil(seconds * 50),
+    weights = new Float64Array(ticks)
+  let total = 0
+  for (let i = 0; i < ticks; i++) {
+    let voiced = !sound
+    if (sound) {
+      const samples = sound.getChannelData(0),
+        step = sound.sampleRate / 50
+      for (let j = Math.floor(i * step); j < (i + 1) * step; j += 4)
+        if (Math.abs(samples[j]) > 0.012) {
+          voiced = true
+          break
+        }
+    }
+    if (voiced) total++
+    weights[i] = total
+  }
+  return (t) => {
+    const k = Math.min(ticks - 1, Math.floor(t * 50))
+    const ratio = total ? Math.max(0, weights[k] - 0.5) / total : t / seconds
+    const page =
+      pages[Math.min(pages.length - 1, Math.floor(ratio * pages.length))]
+    page.forEach((s, i) => {
+      const y =
+        ctx.canvas.height *
+          (place === 'high' ? 0.24 : place === 'middle' ? 0.54 : 0.82) -
+        (page.length - i - 1) * 75
+      if (font === 'panel') {
+        ctx.fillStyle = '#111018cb'
+        const w = ctx.measureText(s).width + 40
+        ctx.fillRect(width / 2 - w / 2, y - 56, w, 74)
+      }
+      ctx.fillStyle = font === 'yellow' ? '#ffdc43' : 'white'
+      ctx.strokeText(s, width / 2, y)
+      ctx.fillText(s, width / 2, y)
+    })
+  }
+}
+export async function render({
+  generated = false,
+  visual,
+  audio,
+  wave,
+  portrait,
+  seconds,
+  script,
+  font,
+  place,
+  cuts,
+  signal,
+  update,
+}) {
+  signal.throwIfAborted()
+  const count = Math.round(seconds * fps)
+  const timeline = segments(cuts, script, count, font)
+  if (!Number.isSafeInteger(count) || count < fps || count > fps * 60)
+    throw Error('成片时长应为 1 至 60 秒。')
+  // Imported cut durations are rounded to four decimal places in the editor.
+  seconds = count / fps
+  generated ||= !!audio?.synthetic
+  const width = portrait ? 1080 : 1920,
+    height = portrait ? 1920 : 1080
+  const avc = { bitrate: videoRate }
+  if (window.ArtIPSpeech) avc.fullCodecString = 'avc1.4d0028'
+  if (!(await canEncodeVideo('avc', { width, height, frameRate: fps, ...avc })))
+    throw Error('此浏览器无法编码 1080p H.264，请换用支持的设备。')
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d', { alpha: false })
+  ctx.font = 'bold 56px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.lineJoin = 'round'
+  ctx.lineWidth = 10
+  ctx.strokeStyle = '#090914'
+  ctx.imageSmoothingQuality = 'high'
+  let movie,
+    source,
+    still,
+    frames,
+    output,
+    cancellation,
+    finished = false,
+    origin = 0
+  const cancelOutput = () => {
+    if (output && !finished) cancellation ??= output.cancel().catch(() => {})
+  }
+  const disposeInputs = () => {
+    movie?.dispose()
+    if (source && source !== movie) source.dispose()
+    movie = source = null
+  }
+  const abort = () => {
+    cancelOutput()
+    // Wake packet iterators even if decoding has not yielded its first buffer.
+    disposeInputs()
+  }
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    signal.throwIfAborted()
+    if (visual.kind === 'video') {
+      movie = open(visual.blob)
+      if (await markedMovie(movie)) {
+        if (audio === visual) throw Error(markedTrack)
+        generated = true
+      }
+      signal.throwIfAborted()
+      const track = await movie.getPrimaryVideoTrack()
+      if (!track) throw Error('无法读取原视频画面')
+      origin = await track.getFirstTimestamp()
+      const duration = (await track.computeDuration()) - origin
+      if (duration + 0.001 < (timeline ? timeline.at(-1).end / fps : seconds))
+        throw Error(
+          '原片长 ' + duration.toFixed(2) + ' 秒，请缩短生成时长或更换原片。',
+        )
+      const stats = await track.computePacketStats(180)
+      if (stats.averagePacketRate < 29.95)
+        throw Error(
+          '原片低于 30 fps，本机没有运动插帧能力。请使用 30 fps 或更高帧率的原片。',
+        )
+      const times = timeline
+        ? timeline.flatMap((c) =>
+            Array.from(
+              { length: c.end - c.start },
+              (_, i) => origin + (c.start + i + 0.5) / fps,
+            ),
+          )
+        : Array.from({ length: count }, (_, i) => origin + (i + 0.5) / fps)
+      frames = new CanvasSink(track, { poolSize: 3 }).canvasesAtTimestamps(
+        times,
+      )
+    } else {
+      if (await markedPNG(visual.blob, signal)) generated = true
+      signal.throwIfAborted()
+      still = await createImageBitmap(visual.blob)
+    }
+    signal.throwIfAborted()
+    let recording
+    if (audio && audio !== visual && !audio.synthetic) {
+      await checkWave(audio.blob, signal)
+      signal.throwIfAborted()
+      source = open(audio.blob)
+      recording = await soundRange(source, signal, audio.blob)
+    }
+    signal.throwIfAborted()
+    const sound =
+      timeline && audio === visual
+        ? await cutAudio(movie, origin, timeline, count, signal)
+        : audio?.synthetic
+          ? await voiceTrack(audio.blob, seconds, signal)
+          : audio
+            ? await decodeSound(
+                audio === visual ? movie : source,
+                audio === visual ? origin : null,
+                seconds,
+                signal,
+                true,
+                undefined,
+                recording,
+              )
+            : null
+    signal.throwIfAborted()
+    const tag = generated ? provenance() : undefined
+    let master = null
+    if (audio && !sound) throw Error('无法取得所选音轨，未保存。')
+    if (sound) {
+      const { sampleRate, numberOfChannels, length } = sound
+      checkMix(length, sampleRate, numberOfChannels)
+      if (length !== Math.round(count * sampleRate / fps))
+        throw Error('音轨与成片时长不一致，未保存。')
+      if (!hasSound(sound))
+        throw Error('所选范围内没有声音，请调整时长、另选音轨或明确选择无声。')
+      // Snapshot the exact post-cut, post-gain PCM before handing it to AAC.
+      // Return the pair only after the complete video has passed readback.
+      if (typeof wave !== 'function') throw Error('无法生成无损母带，未保存。')
+      master = wave(interleave(sound, signal), sampleRate, numberOfChannels, generated, tag)
+      signal.throwIfAborted()
+      await verifyMasterTag(master, length * numberOfChannels * 4, tag)
+      signal.throwIfAborted()
+    }
+    const drawText = makeCaptions(
+      script,
+      ctx,
+      width,
+      seconds,
+      sound,
+      font,
+      place,
+      timeline,
+    )
+    output = new Output({
+      format: new Mp4OutputFormat(generated ? { metadataFormat: 'mdta' } : {}),
+      target: new BufferTarget(),
+    })
+    if (generated) output.setMetadataTags({ raw: { AIGC: tag } })
+    const vid = new CanvasSource(canvas, { codec: 'avc', ...avc })
+    output.addVideoTrack(vid, { frameRate: fps })
+    let music
+    if (sound) {
+      music = new EncodedAudioPacketSource('aac')
+      output.addAudioTrack(music)
+    }
+    const encoded = sound && await encodeAAC(sound, count, signal)
+    signal.throwIfAborted()
+    await output.start()
+    signal.throwIfAborted()
+    // Both tracks must advance together to respect muxer backpressure.
+    async function writeVideo() {
+      for (let i = 0; i < count; i++) {
+        signal.throwIfAborted()
+        const picture = still || (await frames.next()).value?.canvas
+        signal.throwIfAborted()
+        if (!picture) throw Error('解码失败，请检查原片是否完整')
+        const scale = Math.min(width / picture.width, height / picture.height)
+        const w = picture.width * scale,
+          h = picture.height * scale
+        ctx.fillStyle = '#171522'
+        ctx.fillRect(0, 0, width, height)
+        ctx.drawImage(picture, (width - w) / 2, (height - h) / 2, w, h)
+        ctx.fillStyle = 'white'
+        drawText(i / fps)
+        if (generated) {
+          ctx.save()
+          ctx.fillStyle = '#15131be6'
+          ctx.fillRect(26, 34, 338, 72)
+          ctx.textAlign = 'left'
+          ctx.font = 'bold 36px sans-serif'
+          ctx.fillStyle = 'white'
+          ctx.fillText(
+            audio?.synthetic ? 'AI 合成配音 · ArtIP' : 'AI 辅助创作 · ArtIP',
+            43,
+            82,
+          )
+          ctx.restore()
+        }
+        await vid.add(i / fps, 1 / fps)
+        signal.throwIfAborted()
+        update((i + 1) / count)
+      }
+      vid.close()
+    }
+    await Promise.all([
+      writeVideo(),
+      music && writeAAC(music, encoded, signal),
+    ])
+    signal.throwIfAborted()
+    await output.finalize()
+    finished = true
+    signal.throwIfAborted()
+
+    const blob = new Blob([output.target.buffer], { type: 'video/mp4' })
+    const check = open(blob)
+    const stopRead = () => check.dispose()
+    signal.addEventListener('abort', stopRead, { once: true })
+    try {
+      // Input detection tolerates third-party labels. Our own output must
+      // carry this export's exact tag, or omit it entirely for plain edits.
+      if (await movieTag(check) !== tag)
+        throw Error('成片的生成合成标识与本次导出不符，未保存。')
+      signal.throwIfAborted()
+      const video = await check.getPrimaryVideoTrack()
+      if (!video) throw Error('成片缺少画面，未保存。')
+      const stats = await video.computePacketStats()
+      if (
+        (await video.getDisplayWidth()) !== width ||
+        (await video.getDisplayHeight()) !== height ||
+        stats.packetCount !== count ||
+        !Number.isFinite(stats.averagePacketRate) ||
+        Math.abs(stats.averagePacketRate - fps) > 0.01
+      )
+        throw Error('成片尺寸或帧率异常，未保存。')
+      let metrics =
+        width +
+        ' × ' +
+        height +
+        ' · ' +
+        fps +
+        ' fps · ' +
+        Number(seconds.toFixed(2)) +
+        ' 秒'
+      signal.throwIfAborted()
+      const track = await check.getPrimaryAudioTrack()
+      if (sound) {
+        await verifyAudio(track, encoded, signal)
+        metrics += ' · AAC ' + audioRate / 1000 + ' kbps'
+      } else if (track) throw Error('无声作品出现了音轨，未保存。')
+      signal.throwIfAborted()
+      return { blob, metrics, master }
+    } catch (err) {
+      signal.throwIfAborted()
+      throw Error('成片回读未通过。' + err.message)
+    } finally {
+      signal.removeEventListener('abort', stopRead)
+      if (!signal.aborted) stopRead()
+    }
+  } catch (err) {
+    signal.throwIfAborted()
+    throw err
+  } finally {
+    signal.removeEventListener('abort', abort)
+    cancelOutput()
+    await cancellation
+    try {
+      await frames?.return()
+    } finally {
+      still?.close()
+      disposeInputs()
+    }
+  }
+}

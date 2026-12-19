@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#f8f8fb" />
+    <title>ArtIP · 本机视频创作</title>
+    <link rel="stylesheet" href="/artip/app.css" />
+    <link rel="icon" href="/artip/dove.png" />
+    <script type="module" src="/artip/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <a href="/artip/" aria-label="ArtIP 首页"
+        ><img class="brand" alt="" src="/artip/dove.png" />Art<span>IP</span></a
+      ><button id="account" aria-label="账号设置">
+        <i data-icon="user"></i><span id="nick">本机用户</span>
+      </button>
+    </header>
+    <main>
+      <div id="offline" hidden></div>
+      <section id="ip" aria-label="角色空间">
+        <div class="heading">
+          <h1>我的 IP</h1>
+          <button class="small dark" id="newRole">
+            <i data-icon="plus"></i>新建角色
+          </button>
+        </div>
+        <div id="roles" class="rail"></div>
+        <div id="cover">
+          <svg viewBox="0 0 210 230" aria-hidden="true">
+            <defs>
+              <linearGradient id="night" x1="0" y1="0" x2="1" y2="1">
+                <stop stop-color="#f1eaff" />
+                <stop offset=".57" stop-color="#ad91ff" />
+                <stop offset="1" stop-color="#7659db" />
+              </linearGradient>
+              <linearGradient id="glass" x1=".3" y1="0" x2=".6" y2="1">
+                <stop stop-color="#fafaff" />
+                <stop offset="1" stop-color="#aea0ff" />
+              </linearGradient>
+            </defs>
+            <g transform="rotate(13 115 115)">
+              <rect
+                x="57"
+                y="24"
+                width="132"
+                height="173"
+                rx="25"
+                fill="#7053df"
+                stroke="#d1bcff"
+              />
+              <rect
+                x="43"
+                y="39"
+                width="132"
+                height="173"
+                rx="25"
+                fill="url(#night)"
+                stroke="white"
+              />
+            </g>
+            <g transform="rotate(-8 112 122)">
+              <rect
+                x="33"
+                y="41"
+                width="126"
+                height="165"
+                rx="24"
+                fill="#201c37"
+                stroke="#ede7ff"
+                stroke-width="2"
+              />
+              <path
+                d="M45 179Q44 145 72 139L117 137Q146 141 147 180V186Q147 195 135 195H57Q45 195 45 179"
+                fill="url(#night)"
+              />
+              <path d="M76 142V120H113V142Q96 165 76 142" fill="url(#glass)" />
+              <rect
+                x="61"
+                y="64"
+                width="67"
+                height="72"
+                rx="31"
+                fill="url(#glass)"
+              />
+              <path
+                d="M59 105Q50 55 90 56Q138 49 133 111L123 98Q118 86 117 74Q98 98 59 105"
+                fill="#ac8eff"
+              />
+              <rect
+                x="77"
+                y="101"
+                width="5"
+                height="11"
+                rx="2.5"
+                fill="#2b2341"
+              />
+              <rect
+                x="106"
+                y="101"
+                width="5"
+                height="11"
+                rx="2.5"
+                fill="#2b2341"
+              />
+              <path
+                d="M88 120Q94 125 101 120"
+                stroke="#2b2341"
+                stroke-width="2.5"
+                stroke-linecap="round"
+                fill="none"
+              />
+              <circle cx="44" cy="49" r="17" fill="#cbff68" />
+              <path
+                d="M44 40Q45 48 53 49Q45 50 44 58Q43 50 35 49Q43 48 44 40"
+                fill="#1d1834"
+              />
+            </g>
+            <g transform="rotate(6 146 172)">
+              <rect
+                x="98"
+                y="149"
+                width="100"
+                height="46"
+                rx="23"
+                fill="#ceff70"
+              />
+              <path
+                d="M117 170v5m7-10v15m7-21v26m7-20v14m7-11v8m7-15v22m7-26v30m7-23v16m7-13v9m7-6v4"
+                stroke="#24212f"
+                stroke-width="3"
+                stroke-linecap="round"
+              />
+            </g>
+          </svg>
+          <div>
+            <b id="coverTitle">创建你的<br />IP 角色</b>
+            <p id="coverText">用照片、声音和视频<br />建立专属素材库</p>
+            <button class="lime" id="start">
+              创建 IP <i data-icon="arrow"></i>
+            </button>
+          </div>
+        </div>
+        <div class="heading">
+          <h2>角色素材</h2>
+          <button id="rename" class="plain" hidden>编辑名称</button>
+        </div>
+
+        <p class="tip">动态数字人口播暂未开放。可继续管理本机素材、编辑文案和剪辑视频。</p>
+        <button class="quick" id="movieIP">
+          <i data-icon="video"></i
+          ><span
+            >从视频创建 IP<small>选取形象 · 提取原声 · 复用原片</small></span
+          ><i data-icon="next"></i>
+        </button>
+        <button class="quick" id="imageStudio" hidden>
+          <i data-icon="spark"></i>
+          <span>AI 生成形象<small>GPT-Image-2.6 · 用文字生成一张图片</small></span>
+          <i data-icon="next"></i>
+        </button>
+        <div class="tiles" id="tiles"></div>
+        <p class="tip" id="privacy">
+          素材保存在本机，请先确认使用授权。<button
+            class="plain"
+            id="privacyLink"
+          >
+            查看隐私协议
+          </button>
+        </p>
+        <div id="library"></div>
+      </section>
+      <section id="create" hidden aria-label="创作">
+        <div class="heading">
+          <h1>创作</h1>
+          <button id="addSource" class="plain">
+            管理 IP <i data-icon="next"></i>
+          </button>
+        </div>
+        <div id="steps" aria-label="创作步骤">
+          <button data-step="0">文案</button><button data-step="1">角色</button
+          ><button data-step="2">镜头</button
+          ><button data-step="3">成片</button>
+        </div>
+        <div class="stage" id="stage0">
+          <div class="starters">
+            <button class="quick" id="remix">
+              <i data-icon="video"></i
+              ><span>原片改稿<small>从视频提取素材</small></span
+              ><i data-icon="next"></i></button
+            ><button class="quick" id="inspire">
+              <i data-icon="spark"></i
+              ><span>灵感成稿<small>DeepSeek 创作</small></span>
+            </button>
+          </div>
+          <div id="localVoice" class="voiceActions" hidden>
+            <button id="transcribe">
+              <i data-icon="video"></i
+              ><span>提取文案<small>原片转字幕</small></span></button
+            ><button id="speech">
+              <i data-icon="voice"></i
+              ><span>离线配音<small>选择角色音色</small></span>
+            </button>
+          </div>
+          <button id="webVoice" class="accent" hidden>
+            配音与剪辑说明 <i data-icon="next"></i>
+          </button>
+          <div class="card paper">
+            <div class="line">
+              <label for="script">口播文案 · 原片剪辑时仅作字幕</label
+              ><small id="count">0 / 2000</small>
+            </div>
+
+            <div id="copytools" class="rail">
+              <button id="templates">模板</button
+              ><button id="imports">导入</button><button id="find">替换</button
+              ><button id="breaks">分句</button><button id="undo">撤销</button>
+            </div>
+            <textarea
+              id="script"
+              spellcheck="false"
+              maxlength="2000"
+              rows="6"
+              placeholder="写下主题或粘贴口播稿，试试用 DeepSeek 提炼开场和重点…"
+            ></textarea>
+            <div class="line">
+              <small id="estimate"></small
+              ><button id="draftSave" class="accent">存草稿</button
+              ><button id="draftOpen" class="plain">草稿箱</button>
+            </div>
+            <button class="accent" id="manualCuts" hidden>
+              按原片手动分句剪辑
+            </button>
+            <div id="cutInfo"></div>
+            <div class="airow">
+              <button data-mode="polish"><i data-icon="spark"></i>润色</button
+              ><button data-mode="shorten">精简</button
+              ><button data-mode="title">拟标题</button
+              ><button data-mode="storyboard">分镜</button>
+            </div>
+          </div>
+          <div class="card safe">
+            <button id="risk" class="quick">
+              <i data-icon="spark"></i
+              ><span>发布前检查<small id="warnings"></small></span
+              ><i data-icon="next"></i>
+            </button>
+
+            <button id="semantic" class="accent" data-mode="review">
+              DeepSeek 语境复核 <i data-icon="next"></i>
+            </button>
+          </div>
+        </div>
+        <div class="stage" id="stage1" hidden>
+          <div class="card">
+            <label>IP 角色<select id="rolePicker"></select></label>
+            <div class="line">
+              <b>画面</b
+              ><button class="accent" id="sourceTools" hidden>
+                提取形象和原声
+              </button>
+            </div>
+            <div id="portraitList" class="rail"></div>
+            <label>声音<select id="speaker"></select></label>
+            <button class="accent" id="dub" hidden>
+              <i data-icon="voice"></i> 用当前文案离线配音
+            </button>
+            <div id="listen"></div>
+            <p class="meta" id="soundHint"></p>
+            <button class="quick" id="matchSource" hidden>
+              <i data-icon="voice"></i>
+              <span>核对原片台词<small>本机逐句识别，定位原声和画面</small></span>
+              <i data-icon="next"></i>
+            </button>
+          </div>
+          <p class="tip">
+            配音会替换原声音轨，保留原片人物的动作和口型。需要口型匹配时，可用提词器跟拍。请只使用本人或已获授权的素材。
+          </p>
+        </div>
+        <div class="stage" id="stage2" hidden>
+          <div class="card">
+            <div class="line">
+              <b>导演提示</b
+              ><button class="accent" data-mode="director">
+                AI 编排 <i data-icon="spark"></i>
+              </button>
+            </div>
+            <textarea
+              id="director"
+              spellcheck="false"
+              rows="4"
+              maxlength="2000"
+              placeholder="写下节奏、运镜或表演要求，或让 DeepSeek 编排…"
+            ></textarea>
+          </div>
+          <div class="card">
+            <div class="line">
+              <b>拍摄参考</b
+              ><button id="link" class="accent">
+                <i data-icon="link"></i>提取分享文案提示
+              </button>
+            </div>
+            <select id="reference" aria-label="参考视频"></select>
+            <div id="clip"></div>
+            <div id="originalFile"></div>
+            <details id="direction" open>
+              <summary>镜头、场景与人物表现</summary>
+              <div class="styles">
+                <label
+                  >场景<input
+                    id="scene"
+                    maxlength="160"
+                    placeholder="如居家、工作室、门店"
+                /></label>
+                <label
+                  >镜头<input
+                    id="camera"
+                    maxlength="160"
+                    placeholder="如半身中景、产品特写"
+                /></label>
+                <label
+                  >光线<input
+                    id="light"
+                    maxlength="160"
+                    placeholder="如柔和侧光、窗边自然光"
+                /></label>
+                <label
+                  >语气<input
+                    id="tone"
+                    maxlength="160"
+                    placeholder="如亲切讲解、重点放慢"
+                /></label>
+                <label
+                  >道具<input
+                    id="props"
+                    maxlength="160"
+                    placeholder="如展示样品或使用步骤"
+                /></label>
+                <label
+                  >服装<input
+                    id="outfit"
+                    maxlength="600"
+                    placeholder="如白色棉质衬衫"
+                /></label>
+                <label
+                  >动作<input
+                    id="motion"
+                    maxlength="600"
+                    placeholder="如放松肩膀，轻微转身"
+                /></label>
+                <label
+                  >表情<input
+                    id="expression"
+                    maxlength="600"
+                    placeholder="如看向镜头，偶尔微笑"
+                /></label>
+              </div>
+            </details>
+            <div id="directionTools" hidden>
+              <p class="tip">按原片剪辑，保留真人和同期声。点击解析仅将导演提示与拍摄要求发给 OpenAI，使用 API 额度。文案、音视频留在本机。</p>
+              <button class="accent" id="planDirections">解析要求并核对剪辑</button>
+              <button class="accent" id="designDirections">按以上要求设计静态造型</button>
+            </div>
+            <small
+              >提示用于拍摄和分镜。本机剪辑保留原片画面。<button
+                id="shoot"
+                class="primary"
+              >
+                打开提词器跟拍
+              </button></small
+            >
+          </div>
+        </div>
+        <div class="stage" id="stage3" hidden>
+          <div id="recap" class="card"></div>
+          <div class="card">
+            <b>字幕与包装</b>
+            <div class="split">
+              <label
+                >字幕样式<select id="font">
+                  <option value="white">白字描边</option>
+                  <option value="yellow">明黄强调</option>
+                  <option value="panel">深色底板</option>
+                  <option value="off">关闭字幕</option>
+                </select></label
+              >
+              <label
+                >字幕位置<select id="place">
+                  <option value="low">下方</option>
+                  <option value="middle">居中</option>
+                  <option value="high">上方</option>
+                </select></label
+              >
+            </div>
+            <button class="accent" id="captionPreview">预览字幕样式</button>
+          </div>
+
+          <div class="card">
+            <div class="line"><b>输出设置</b><small>MP4</small></div>
+            <div class="split">
+              <label
+                >画幅<select id="orientation">
+                  <option value="portrait">竖屏 9∶16</option>
+                  <option value="landscape">横屏 16∶9</option>
+                </select></label
+              ><label
+                >时长（秒）<input
+                  id="seconds"
+                  type="number"
+                  inputmode="numeric"
+                  min="1"
+                  max="60"
+                  value="10"
+              /></label>
+            </div>
+            <p class="meta">1080p · 30 fps · AAC 192 kbps · 最长 60 秒</p>
+            <p class="tip">
+              视频按设定时长从开头截取，录音不足时尾部留白。普通字幕的时间按音量估算，导入
+              SRT 可按时间轴剪辑。
+            </p>
+            <label class="consent"
+              ><input
+                type="checkbox"
+                id="renderRights"
+              />我已核对画面、录音、字幕和时长，确认拥有素材使用授权。</label
+            >
+            <label class="consent"><input type="checkbox" id="previewFirst" />
+              保存前试映成片，可核对画面、声音和字幕后返回修改。</label>
+            <p id="editMode" class="tip" role="status"></p>
+            <button class="primary" id="generate">
+              <i data-icon="spark"></i>导出剪辑
+            </button>
+          </div>
+        </div>
+        <div class="flow">
+          <button id="backStep">上一步</button
+          ><button id="nextStep" class="primary"></button>
+        </div>
+      </section>
+      <section id="works" hidden aria-label="作品">
+        <div class="heading">
+          <h1>作品</h1>
+          <button class="plain" id="refresh">
+            <i data-icon="refresh"></i>刷新
+          </button>
+        </div>
+        <div class="split filters">
+          <select id="filter" aria-label="筛选角色"></select
+          ><select id="order" aria-label="作品排序">
+            <option value="time">生成时间</option>
+            <option value="role">角色形象</option>
+          </select>
+          <button
+            class="sort"
+            id="sortDir"
+            aria-label="生成时间降序，点击切换升序"
+          >
+            ↓
+          </button>
+        </div>
+        <div id="cloudJobs"></div>
+        <div id="jobs"></div>
+      </section>
+      <section id="me" hidden aria-label="我的">
+        <div class="heading"><h1>我的</h1></div>
+        <div class="profile">
+          <i data-icon="user"></i>
+          <div>
+            <h2 id="userName"></h2>
+            <small id="visitor"></small>
+          </div>
+        </div>
+        <div class="card menu">
+          <button id="settings">
+            <i data-icon="user"></i>账号设置<i data-icon="next"></i>
+          </button>
+          <button id="backup">
+            <i data-icon="save"></i>本机数据备份与恢复<i
+              data-icon="next"
+            ></i></button
+          ><button id="update">
+            <i data-icon="refresh"></i>版本更新<i data-icon="next"></i>
+          </button>
+          <button id="connect">
+            <i data-icon="spark"></i>创作工具与隐私<i
+              data-icon="next"
+            ></i></button
+          ><button id="legal">
+            <i data-icon="works"></i>隐私与用户协议<i
+              data-icon="next"
+            ></i></button
+          ><button id="contact">
+            <i data-icon="mail"></i>联系我们<i data-icon="next"></i>
+          </button>
+        </div>
+        <p class="tip">
+          OpenGodAI 开发 ·
+          作品保存在本机。请在清理数据前备份。
+        </p>
+      </section>
+    </main>
+    <nav aria-label="主导航">
+      <button data-tab="ip" aria-current="page"><i data-icon="ip"></i>IP</button
+      ><button data-tab="create"><i data-icon="spark"></i>创作</button
+      ><button data-tab="works"><i data-icon="works"></i>作品</button
+      ><button data-tab="me"><i data-icon="user"></i>我的</button>
+    </nav>
+    <dialog id="sheet">
+      <div class="line">
+        <h2 id="sheetTitle"></h2>
+        <button id="close" aria-label="关闭"><i data-icon="close"></i></button>
+      </div>
+      <div id="sheetBody"></div>
+    </dialog>
+    <dialog id="fileExport" aria-labelledby="exportTitle" aria-describedby="exportName exportNote">
+      <div class="export-heading">
+        <i data-icon="save"></i>
+        <div>
+          <h2 id="exportTitle" role="status"></h2>
+          <bdi id="exportName"></bdi>
+        </div>
+      </div>
+      <div id="exportMeter">
+        <progress id="exportProgress" aria-label="已写入文件的进度"></progress>
+        <div class="line">
+          <span id="exportBytes"></span>
+          <strong id="exportPercent"></strong>
+        </div>
+      </div>
+      <p id="exportNote"></p>
+      <button id="exportAction" type="button">取消导出</button>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>
