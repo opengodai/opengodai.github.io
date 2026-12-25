@@ -3835,10 +3835,50 @@ document.addEventListener('click', async (e) => {
 
 const androidApp = location.origin === 'https://appassets.androidplatform.net'
 const cloudAvailable = false
-const imageStudioAvailable = location.origin === 'http://127.0.0.1:18299'
+// The owner's link to the public page carries a ticket for the studio on the owner's
+// Mac. It is kept in this browser and leaves the address bar at once.
+const remoteStudio = (() => {
+  if (location.origin !== 'https://opengodai.github.io') return ''
+  const valid = (ticket) => /^[0-9a-f]{32}\.[0-9a-f]{32}$/.test(ticket) ? ticket : ''
+  try {
+    const given = location.hash.startsWith('#studio=') ? valid(location.hash.slice(8)) : ''
+    if (location.hash.startsWith('#studio=')) history.replaceState(null, '', location.pathname)
+    if (given && given !== localStorage.getItem('artip-studio') &&
+        confirm('这个链接会把此浏览器连到一台 Mac 上的 ArtIP 工作室，之后在 AI 功能里填写的内容会发给它。只在链接来自你自己时确认。'))
+      localStorage.setItem('artip-studio', given)
+    return valid(localStorage.getItem('artip-studio') || '')
+  } catch { return '' }
+})()
+const remoteCopy = remoteStudio
+  ? '你正在通过互联网使用自己 Mac 上的工作室。页面里写“本机工作室”或“这台 Mac”的处理都在那台 Mac 上完成，填写的内容、选用的录音和取回的结果经 Cloudflare 的加密通道传送。'
+  : ''
+if (remoteStudio) {
+  const [note, key] = remoteStudio.split('.'), plain = fetch.bind(globalThis)
+  let address
+  // The Mac gets a new address whenever its tunnel starts, and leaves it in a note.
+  const find = () => address ||= plain('https://gist.githubusercontent.com/opengodai/' + note + '/raw/address',
+    { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' })
+    .then((res) => res.ok ? res.text() : '')
+    .then((text) => {
+      const found = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.exec(text.trim())
+      if (!found) throw TypeError('The studio has left no address.')
+      return found[0]
+    })
+  globalThis.artipRemote = true // speech.js asks the same studio
+  globalThis.fetch = async (input, init = {}) => {
+    if (typeof input !== 'string' || !input.startsWith('/artip/api/')) return plain(input, init)
+    try {
+      return await plain(await find() + input, { ...init, mode: 'cors', headers: { ...init.headers, 'X-ArtIP-Key': key } })
+    } catch (err) {
+      if (err.name !== 'AbortError') address = null // the Mac may have a new address by now
+      throw err
+    }
+  }
+}
+const imageStudioAvailable = location.origin === 'http://127.0.0.1:18299' || !!remoteStudio
 // labelStudio() replaces this text with one that names the provider.
 let offlineCopy = imageStudioAvailable
-  ? '解析剪辑和生成图片会把填写的内容发给本机工作室配置的外部 AI 服务。服务名称读取后显示在这里。'
+  ? remoteCopy + '解析剪辑和生成图片会把填写的内容发给本机工作室配置的外部 AI 服务。服务名称读取后显示在这里。'
   : '当前仅使用本机工具，文案不会发送到云端。'
 let stage = 0
 const modeNames = {
@@ -4271,7 +4311,7 @@ function labelStudio() {
   const claude = studio?.claude && 'Claude（Anthropic），占用本机登录的 Claude 账户用量。'
   $('directionCopy').textContent = '按原片剪辑，保留真人和同期声。点击解析会把导演提示与拍摄要求发给 ' +
     (claude || studioName() + '，' + terms) + '文案、音视频留在本机。'
-  offlineCopy = (claude ? '文案助手和解析剪辑会把文案、时长、导演提示和拍摄要求发给 ' + claude + '生成图片'
+  offlineCopy = remoteCopy + (claude ? '文案助手和解析剪辑会把文案、时长、导演提示和拍摄要求发给 ' + claude + '生成图片'
     : '解析剪辑会把导演提示和拍摄要求发给 ' + studioName() + '。生成图片') + (agnes && !local ? '或视频' : '') +
     '会' + (claude ? '把描述发给 ' + studioName() : '发送描述') + '，静态造型设计还会发送裁剪的头部参考和生成图。' + terms +
     (local ? 'AI 视频由这台 Mac 生成，' + (claude ? '只有请 Claude 改写时才发送描述。' : '描述不会发送。') : '') +

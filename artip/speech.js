@@ -169,7 +169,7 @@ export async function speak(text, speed, signal, voice = '', onProgress, verifyR
     pcm = new Uint8Array(mono.buffer)
   }
   let bytes
-  if (globalThis.location?.origin === 'http://127.0.0.1:18299') {
+  if (globalThis.location?.origin === 'http://127.0.0.1:18299' || globalThis.artipRemote === true) {
     if (!pcm) throw Error('请选择原声。')
     const response = await fetch('/artip/api/voice', {
       method: 'POST', mode: 'same-origin', redirect: 'error', credentials: 'omit', signal,
@@ -492,7 +492,7 @@ async function transcription(sound, signal) {
   try {
     const pcm = await recognitionPCM(sound, job.signal)
     job.signal.throwIfAborted()
-    if (globalThis.location?.origin === 'http://127.0.0.1:18299') {
+    if (globalThis.location?.origin === 'http://127.0.0.1:18299' || globalThis.artipRemote === true) {
       const response = await fetch('/artip/api/transcript', {
         method: 'POST', mode: 'same-origin', redirect: 'error', credentials: 'omit',
         signal: job.signal, body: pcm,
