@@ -888,6 +888,9 @@ html {
 #sheetBody .split > * {
   margin: 0;
 }
+#sheetBody .split + .meta {
+  margin-top: 10px;
+}
 #sheetBody .small.dark:focus-within {
   outline: 3px solid var(--violet);
 }

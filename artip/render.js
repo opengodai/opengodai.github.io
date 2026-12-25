@@ -10,6 +10,7 @@ import {
   CanvasSource,
   AudioBufferSource,
   EncodedAudioPacketSource,
+  EncodedVideoPacketSource,
   EncodedPacketSink,
   NullTarget,
   AudioBufferSink,
@@ -41,6 +42,101 @@ export async function markedMP4(blob) {
   const input = open(blob)
   try { return await markedMovie(input) }
   finally { input.dispose() }
+}
+
+// A film with an AI voice or caption has the provenance tag, too. This second
+// value is only in clips whose picture was generated. It holds the size, frame
+// rate and length that the model delivered.
+export async function generatedClip(blob) {
+  const input = open(blob)
+  try {
+    const native = (await input.getMetadataTags()).raw?.['ArtIP.generated']
+    return typeof native === 'string' && await markedMovie(input)
+      ? { ...await movieFacts(input), native: native.slice(0, 80) } : null
+  } finally { input.dispose() }
+}
+
+// The frame rate uses the same packets as the check in render().
+async function movieFacts(input) {
+  const video = await input.getPrimaryVideoTrack()
+  return {
+    width: await video.getDisplayWidth(), height: await video.getDisplayHeight(),
+    fps: (await video.computePacketStats(180)).averagePacketRate,
+    seconds: await video.computeDuration() - await video.getFirstTimestamp(),
+    sound: !!(await input.getPrimaryAudioTrack()),
+  }
+}
+// A clip from the studio's video service arrives without this app's tags. Copy
+// every encoded packet into an MP4 that carries them and read the copy back.
+// Nothing is decoded, so picture and sound stay exactly as generated. A valid
+// provenance tag of the service itself is kept. native is the description of
+// the model's own output if this file was derived from it.
+export async function markGenerated(blob, signal, native) {
+  const source = open(blob)
+  const output = new Output({
+    format: new Mp4OutputFormat({ metadataFormat: 'mdta' }), target: new BufferTarget(),
+  })
+  let check, finished = false
+  const packets = (track) => new EncodedPacketSink(track).packets()
+  try {
+    const video = await source.getPrimaryVideoTrack().catch(() => null)
+    if (!video) throw Error('生成的文件不完整或缺少画面，未保存。')
+    const before = await movieFacts(source)
+    const tag = await markedMovie(source) ? await movieTag(source) : provenance()
+    const measured = [before.width + ' × ' + before.height, +before.fps.toFixed(2) + ' fps',
+      before.seconds.toFixed(1) + ' 秒', before.sound ? '有声' : '无声'].join(' · ')
+    native = typeof native === 'function' ? native(measured) : native || measured
+    const tracks = [video, await source.getPrimaryAudioTrack()].filter(Boolean)
+    const copies = []
+    for (const track of tracks) {
+      const codec = await track.getCodec()
+      if (!codec) throw Error('无法识别生成文件的编码，未保存。')
+      const copy = track === video ? new EncodedVideoPacketSource(codec) : new EncodedAudioPacketSource(codec)
+      if (track === video) output.addVideoTrack(copy, { rotation: await video.getRotation() })
+      else output.addAudioTrack(copy)
+      copies.push(copy)
+    }
+    output.setMetadataTags({ raw: { AIGC: tag, 'ArtIP.generated': native } })
+    signal.throwIfAborted()
+    await output.start()
+    // Both tracks must advance together to respect muxer backpressure.
+    await Promise.all(tracks.map(async (track, i) => {
+      let meta = { decoderConfig: await track.getDecoderConfig() }
+      for await (const packet of packets(track)) {
+        signal.throwIfAborted()
+        await copies[i].add(packet, meta)
+        meta = undefined
+      }
+      copies[i].close()
+    }))
+    signal.throwIfAborted()
+    await output.finalize()
+    finished = true
+    const result = new Blob([output.target.buffer], { type: 'video/mp4' })
+    check = open(result)
+    const changed = () => { throw Error('写入生成标识后的文件与原始结果不一致，未保存。') }
+    const written = [await check.getPrimaryVideoTrack(), await check.getPrimaryAudioTrack()].filter(Boolean)
+    if (await movieTag(check) !== tag || (await generatedClip(result))?.native !== native ||
+        written.length !== tracks.length) changed()
+    for (const [i, track] of tracks.entries()) {
+      const copy = packets(written[i])
+      for await (const packet of packets(track)) {
+        signal.throwIfAborted()
+        const { value } = await copy.next()
+        if (!value || value.type !== packet.type || value.byteLength !== packet.byteLength ||
+            Math.abs(value.timestamp - packet.timestamp) > .0005 ||
+            !packet.data.every((byte, at) => byte === value.data[at])) changed()
+      }
+      if (!(await copy.next()).done) changed()
+    }
+    const after = await movieFacts(check)
+    if (after.width !== before.width || after.height !== before.height || after.sound !== before.sound) changed()
+    return { blob: result, ...after, native }
+  } finally {
+    if (!finished) await output.cancel().catch(() => {})
+    source.dispose()
+    check?.dispose()
+  }
 }
 
 // Store the attribution in the PNG itself so a download, reimport or legacy
@@ -103,7 +199,9 @@ export async function markedPNG(blob, signal) {
   return (await pngTag(blob, signal)) !== undefined
 }
 export async function framePNG(png, movie) {
-  if (!(await markedMP4(movie))) return png
+  return (await markedMP4(movie)) ? markPNG(png) : png
+}
+export async function markPNG(png) {
   // A new local identifier avoids copying arbitrary third-party text into
   // the still. Insert after IHDR, preserving every byte of the image data.
   const tag = provenance()
@@ -1107,6 +1205,8 @@ export async function render({
     output,
     cancellation,
     finished = false,
+    native = '',
+    delivered,
     origin = 0
   const cancelOutput = () => {
     if (output && !finished) cancellation ??= output.cancel().catch(() => {})
@@ -1133,16 +1233,22 @@ export async function render({
       signal.throwIfAborted()
       const track = await movie.getPrimaryVideoTrack()
       if (!track) throw Error('无法读取原视频画面')
+      // What the model delivered is named beside the size of the export.
+      if (visual.design) {
+        const size = (await track.getDisplayWidth()) + ' × ' + (await track.getDisplayHeight())
+        delivered = visual.native || size
+        native = ' · 模型画面 ' + (/^\d+ × \d+(?: · [\d.]+ fps)?/.exec(delivered)?.[0] || size)
+      }
       origin = await track.getFirstTimestamp()
       const duration = (await track.computeDuration()) - origin
       if (duration + 0.001 < (timeline ? timeline.at(-1).end / fps : seconds))
         throw Error(
-          '原片长 ' + duration.toFixed(2) + ' 秒，请缩短生成时长或更换原片。',
+          '画面长 ' + duration.toFixed(2) + ' 秒，请缩短生成时长或更换画面。',
         )
       const stats = await track.computePacketStats(180)
       if (stats.averagePacketRate < 29.95)
         throw Error(
-          '原片低于 30 fps，本机没有运动插帧能力。请使用 30 fps 或更高帧率的原片。',
+          '画面低于 30 fps，请使用 30 fps 或更高帧率的画面。',
         )
       const times = timeline
         ? timeline.flatMap((c) =>
@@ -1156,7 +1262,7 @@ export async function render({
         times,
       )
     } else {
-      if (await markedPNG(visual.blob, signal)) generated = true
+      if (await markedPNG(visual.blob, signal) || visual.design) generated = true
       signal.throwIfAborted()
       still = await createImageBitmap(visual.blob)
     }
@@ -1218,7 +1324,9 @@ export async function render({
       format: new Mp4OutputFormat(generated ? { metadataFormat: 'mdta' } : {}),
       target: new BufferTarget(),
     })
-    if (generated) output.setMetadataTags({ raw: { AIGC: tag } })
+    // A film of a generated picture must not come back as own footage either.
+    if (visual.design) delivered ||= still.width + ' × ' + still.height
+    if (generated) output.setMetadataTags({ raw: { AIGC: tag, ...(delivered ? { 'ArtIP.generated': delivered } : {}) } })
     const vid = new CanvasSource(canvas, { codec: 'avc', ...avc })
     output.addVideoTrack(vid, { frameRate: fps })
     let music
@@ -1236,7 +1344,7 @@ export async function render({
         signal.throwIfAborted()
         const picture = still || (await frames.next()).value?.canvas
         signal.throwIfAborted()
-        if (!picture) throw Error('解码失败，请检查原片是否完整')
+        if (!picture) throw Error('解码失败，请检查视频文件是否完整')
         const scale = Math.min(width / picture.width, height / picture.height)
         const w = picture.width * scale,
           h = picture.height * scale
@@ -1253,7 +1361,9 @@ export async function render({
           ctx.font = 'bold 36px sans-serif'
           ctx.fillStyle = 'white'
           ctx.fillText(
-            audio?.synthetic ? 'AI 合成配音 · ArtIP' : 'AI 辅助创作 · ArtIP',
+            visual.design
+              ? audio?.synthetic ? 'AI 生成合成 · ArtIP' : 'AI 生成画面 · ArtIP'
+              : audio?.synthetic ? 'AI 合成配音 · ArtIP' : 'AI 辅助创作 · ArtIP',
             43,
             82,
           )
@@ -1303,7 +1413,8 @@ export async function render({
         fps +
         ' fps · ' +
         Number(seconds.toFixed(2)) +
-        ' 秒'
+        ' 秒' +
+        native
       signal.throwIfAborted()
       const track = await check.getPrimaryAudioTrack()
       if (sound) {

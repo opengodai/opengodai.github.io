@@ -164,7 +164,12 @@
         </button>
         <button class="quick" id="imageStudio" hidden>
           <i data-icon="spark"></i>
-          <span>AI 生成形象<small>GPT-Image-2.6 · 用文字生成一张图片</small></span>
+          <span>AI 生成形象<small id="imageModel">用文字生成图片</small></span>
+          <i data-icon="next"></i>
+        </button>
+        <button class="quick" id="videoStudio" hidden>
+          <i data-icon="video"></i>
+          <span>AI 生成视频<small id="videoModel"></small></span>
           <i data-icon="next"></i>
         </button>
         <div class="tiles" id="tiles"></div>
@@ -255,7 +260,7 @@
             </button>
 
             <button id="semantic" class="accent" data-mode="review">
-              DeepSeek 语境复核 <i data-icon="next"></i>
+              <span>DeepSeek 语境复核</span> <i data-icon="next"></i>
             </button>
           </div>
         </div>
@@ -282,7 +287,7 @@
             </button>
           </div>
           <p class="tip">
-            配音会替换原声音轨，保留原片人物的动作和口型。需要口型匹配时，可用提词器跟拍。请只使用本人或已获授权的素材。
+            配音会替换原声音轨，画面中人物的动作和口型不变。需要口型匹配时，可用提词器跟拍。请只使用本人或已获授权的素材。
           </p>
         </div>
         <div class="stage" id="stage2" hidden>
@@ -365,7 +370,7 @@
               </div>
             </details>
             <div id="directionTools" hidden>
-              <p class="tip">按原片剪辑，保留真人和同期声。点击解析仅将导演提示与拍摄要求发给 OpenAI，使用 API 额度。文案、音视频留在本机。</p>
+              <p class="tip" id="directionCopy">按原片剪辑，保留真人和同期声。点击解析仅将导演提示与拍摄要求发给本机工作室配置的外部 AI 服务，使用 API 额度。文案、音视频留在本机。</p>
               <button class="accent" id="planDirections">解析要求并核对剪辑</button>
               <button class="accent" id="designDirections">按以上要求设计静态造型</button>
             </div>

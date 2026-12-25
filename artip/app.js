@@ -411,6 +411,49 @@ async function markedVoice(blob) {
   try { return JSON.parse(info.slice(20).split('\0')[0])?.AIGC?.Label === '1' }
   catch { return false }
 }
+// What a record keeps of a generated clip: the model's own numbers, and the
+// length and size of the file itself.
+function clipFacts(clip) {
+  return { native: clip.native, clipSeconds: clip.seconds, frame: clip.width + ' × ' + clip.height }
+}
+// Whether a file shows a generated picture. For a clip the answer holds what the
+// model delivered. A picture is told by its name: the tag alone may come from a
+// frame of recorded footage with an AI voice.
+async function generatedMedia({ kind, name, blob }) {
+  if (kind !== 'video') return /^AI(生成|场景)-/.test(name)
+  let reader
+  try { reader = await import('/artip/render.js') }
+  catch { throw Error('处理组件没有载入。请确认网络或本机工作室正常后重试，仍不行请刷新页面。') }
+  return reader.generatedClip(blob).catch(() => null) // left to the checks that every video passes
+}
+// Earlier versions kept generated pictures without a mark in the record, in the
+// file or in both. Each is marked once.
+async function markOldPictures() {
+  const old = []
+  for (const x of all('image').filter((x) => /^AI(生成|场景)-/.test(x.name))) {
+    // The app's own mark stands right behind the header of a PNG file.
+    const open = x.blob.type === 'image/png' && await x.blob.slice(37, 45).text().catch(() => '') !== 'iTXtAIGC'
+    if (!x.design || open) old.push(x)
+  }
+  if (!old.length) return
+  const { markPNG, markedPNG } = await import('/artip/render.js')
+  for (const x of old) {
+    let blob = x.blob
+    try {
+      if (!(await markedPNG(blob))) blob = new File([await markPNG(blob)], x.name, { type: blob.type })
+    } catch { /* Converted to another format: only the record can be marked. */ }
+    if (x.design && blob === x.blob) continue
+    const marked = await tx('readwrite', (s) => s.get(x.id), (s, row) => {
+      if (!row || recordMetadata(row) !== recordMetadata(x)) return
+      const next = { ...row, design: true, blob }
+      s.put(next)
+      return next
+    }).catch(() => null) // tried again at the next start
+    // An export compares the row on the page with the stored one.
+    if (marked) records = records.map((r) => r.id === marked.id ? marked : r)
+  }
+  if (!sheet.open) draw() // an open sheet may still show or offer an old file
+}
 async function requireRecording(blob) {
   if (await markedVoice(blob))
     throw Error('文件带有生成合成标识。请从原角色的声音库选用，或按当前文案重新配音。')
@@ -594,7 +637,7 @@ async function listenMaster(x, withPicture = false) {
     url = URL.createObjectURL(job.master)
     player = media('voice', url)
     player.addEventListener('error', () => fail(Error('本机无法播放这份 WAV 母带。')), { signal })
-    const note = marked ? '本作品带有 AI 生成合成标识，可能仅文案使用了 AI。' : ''
+    const note = marked ? '本作品带有 AI 生成合成标识，画面、声音或文案中至少一项使用了 AI。' : ''
     if (withPicture) {
       const { reviewFrames } = await import('/artip/render.js')
       if (!valid()) return
@@ -698,9 +741,12 @@ function details(x) {
     body.append(reviewButton(x), button('回听与保存 WAV 母带', () => listenMaster(x), 'master-action'))
   if (x.kind === 'video')
     body.append(
-      button('提取形象和原声 · 改稿', () => movieForm(x.blob, x), 'primary'),
+      ...(x.design ? [] : [button('提取形象和原声 · 改稿', () => movieForm(x.blob, x), 'primary')]),
       button('暂停并提取当前帧为形象', () => frame(m, x)),
     )
+  if (x.design)
+    body.append(el('p', 'tip', 'AI 生成画面，不是真实拍摄。画面上不一定有可见标识，发布请使用创作页导出的成片。'),
+      ...(x.native ? [el('p', 'meta', '模型原始输出 · ' + x.native)] : []))
   body.append(
     download(src(x), x.kind === 'job' ? 'ArtIP-' + x.created + '.mp4' : x.name),
     button('删除', () => remove(x), 'danger'),
@@ -868,7 +914,7 @@ function stopTracks(stream) {
   stream?.getTracks().forEach((t) => t.stop())
 }
 function add(kind, file, source, design) {
-  if (kind === 'video' && file && !source) return movieForm(file)
+  if (kind === 'video' && file && !source) return importMovie(file)
   const [name, action] = types[kind],
     accept = (kind === 'voice' ? 'audio' : kind) + '/*'
   const row = el(
@@ -886,9 +932,8 @@ function add(kind, file, source, design) {
   if (file && (!file.size || !file.type.startsWith(accept.slice(0, -1)) || file.type.includes('svg')))
     throw Error('请选择有效的' + name + '文件')
   show(
-    '添加' + name,
-    row,
-    el('p', 'tip', '导入时只保存到本机。请选择已获授权的素材。'),
+    design ? '核对 AI 图片' : '添加' + name,
+    ...(design ? [] : [row, el('p', 'tip', '导入时只保存到本机。请选择已获授权的素材。')]),
   )
   if (!file) return
   const role = active, d = draft()
@@ -909,9 +954,7 @@ function add(kind, file, source, design) {
   m.onerror = () => {
     if (body.contains(m)) error(Error('此浏览器无法预览，请换用可播放的文件。'))
   }
-  if (design) body.append(el('p', 'tip', design.voice
-    ? '静态设计稿已通过自动检查。保存后选用同一原片的参考音频，口形不随音轨变化。请核对人物和场景。'
-    : '静态设计稿已通过自动检查。未找到配对原声，将按无声保存。请核对人物和场景。'))
+  if (design) body.append(el('p', 'tip', design.note))
   body.append(
     m,
     el('p', 'meta', file.name),
@@ -926,9 +969,15 @@ function add(kind, file, source, design) {
           kind,
           created: Date.now(),
           blob: file,
-          ...(design ? { design: true } : {}),
+          ...(design || source?.design ? { design: true } : {}),
         }
         try {
+          if (design) {
+            const { markPNG, markedPNG } = await import('/artip/render.js')
+            if (!(await markedPNG(file)))
+              item.blob = new File([await markPNG(file)], file.name, { type: file.type })
+            if (!approval.valid()) return
+          } else if (kind === 'image' && await generatedMedia(item)) item.design = true
           if (kind === 'voice') {
             await requireRecording(file)
             if (!approval.valid()) return
@@ -947,8 +996,9 @@ function add(kind, file, source, design) {
             delete d.cuts
             d.seconds = '10'
           }
+          startShape(d, item)
           d.visual = item.id
-          if (design) {
+          if (design && 'voice' in design) {
             const voice = get(design.voice)
             d.speaker = voice?.kind === 'voice' && voice.role === role ? voice.id : 'mute'
             if (d.speaker !== 'mute' && voice.clipSeconds)
@@ -1141,7 +1191,8 @@ function ipPage() {
               el(
                 'small',
                 '',
-                types[x.kind][0] +
+                (x.design ? 'AI ' : '') +
+                  types[x.kind][0] +
                   ' · ' +
                   (x.blob.size / 1048576).toFixed(2) +
                   ' MB',
@@ -1216,22 +1267,51 @@ function reconcileMedia(d, list, voices) {
     d.speaker = 'mute'
     notice = '原画面不可用，已清除剪辑时间。请重新选择画面和声音。'
   } else if (d.speaker && d.speaker !== 'mute' &&
-    !(d.speaker === 'original' && visual?.kind === 'video') &&
+    !(d.speaker === 'original' && visual?.kind === 'video' && !visual.design) &&
     !voices.some((x) => x.id === d.speaker)) {
+    notice = d.speaker === 'original' && visual?.kind === 'video'
+      ? 'AI 生成的画面没有可核对的原声，已切换为无声。可另选录音或配音。'
+      : '原音轨不可用，已切换为无声。请重新选择声音。'
     d.speaker = 'mute'
-    notice = '原音轨不可用，已切换为无声。请重新选择声音。'
   }
   return notice
+}
+// A generated clip starts at its own length, other media at the default.
+function startLength(x) {
+  return x?.kind === 'video' && x.design && x.clipSeconds
+    ? String(Math.max(1, Math.floor(x.clipSeconds + .001))) : '10'
+}
+// Its shape is chosen with it, or a wide clip would shrink into a tall film. Called
+// before x becomes the picture: other media get the draft's own shape back, unless
+// it was changed since or another picture was chosen with its own shape.
+function startShape(d, x) {
+  const { own, clip, of } = d.shapes || {}
+  if (d.orientation === clip && (!d.visual || d.visual === of)) d.orientation = own
+  delete d.shapes
+  // A film that was imported again can have another shape than the clip in it.
+  const [width, height] = x?.kind === 'video' && x.design ? (x.frame || x.native || '').split(' × ').map(parseFloat) : []
+  if (!width || !height) return
+  const shape = width > height ? 'landscape' : 'portrait'
+  d.shapes = { own: d.orientation, clip: shape, of: x.id }
+  d.orientation = shape
 }
 function creation() {
   const d = draft(),
     images = assets('image'),
-    videos = assets('video'),
+    videos = assets('video').filter((x) => !x.design),
+    clips = assets('video').filter((x) => x.design),
     voices = assets('voice')
-  const list = videos.concat(images)
-  const freshMovie = d.visual === undefined && videos.length && !d.cuts
+  // Generated clips come last, so a new draft starts with the role's own media.
+  const list = [...videos, ...images, ...clips]
+  const fresh = d.visual === undefined && !d.cuts
   const notice = reconcileMedia(d, list, voices)
-  if (freshMovie) { d.speaker = 'original'; d.reference = d.visual }
+  if (fresh && get(d.visual)?.kind === 'video') {
+    if (get(d.visual).design) {
+      d.seconds = startLength(get(d.visual))
+      startShape(d, get(d.visual))
+    } else d.speaker = 'original'
+    d.reference = d.visual
+  }
   if (notice) toast(notice)
   select(
     'rolePicker',
@@ -1245,14 +1325,16 @@ function creation() {
       const b = button(
         x.kind === 'image'
           ? media(x.kind, src(x), x.name)
-          : '视频 ' + (videos.indexOf(x) + 1),
+          : x.design ? 'AI 视频 ' + (clips.indexOf(x) + 1) : '视频 ' + (videos.indexOf(x) + 1),
         () => {
           if (d.visual !== x.id) {
             delete d.cuts
-            d.seconds = '10'
+            d.seconds = startLength(x)
+            startShape(d, x)
           }
           d.visual = x.id
-          if (x.kind === 'video') d.speaker = 'original'
+          if (x.kind === 'video' && !x.design) d.speaker = 'original'
+          else if (x.kind === 'video' && d.speaker === 'original') d.speaker = 'mute'
           d.reference = x.kind === 'video' ? x.id : ''
           creation()
         },
@@ -1268,24 +1350,30 @@ function creation() {
     button('+ 视频', () => withRole(() => add('video'))),
   )
   const isMovie = get(d.visual)?.kind === 'video'
+  const isOriginal = isMovie && !get(d.visual).design
   const originalFile = $('originalFile')
   originalFile.replaceChildren()
   if (isMovie) {
     const source = get(d.visual)
-    originalFile.append(download(src(source), source.name, '保存原始视频和同期声 · 不应用剪辑'))
+    originalFile.append(download(src(source), source.name,
+      isOriginal ? '保存原始视频和同期声 · 不应用剪辑' : '保存 AI 生成的视频 · 不应用剪辑'),
+    ...(isOriginal ? [] : [el('p', 'meta', '这个文件的画面上不一定有可见标识，发布请使用导出的成片。')]))
   }
   $('editMode').textContent = !d.visual
     ? '请在角色页选择已授权的画面。'
+    : isMovie && !isOriginal
+      ? 'AI 生成的画面，成片会带生成标识。不使用视频自带的声音，人物不会按文案说话，导演提示也不生效。'
     : isMovie
       ? d.speaker === 'original' ? '保留同期声和原片动作，修改文案只会改变字幕。'
         : d.speaker === 'mute' ? '导出无声原片，保留画面中的口型和动作。'
           : '已选替换音轨。画面仍按原片说话，口型与新声音可能不一致。'
       : '静态图文 · 照片不会开口说话。'
-  $('generate').textContent = !d.visual ? '导出作品' : isMovie ? '导出原片剪辑' : '导出静态图文'
+  $('generate').textContent = !d.visual ? '导出作品' : isOriginal ? '导出原片剪辑'
+    : isMovie ? '导出 AI 画面' : '导出静态图文'
   d.speaker = select(
     'speaker',
     [
-      ...(isMovie ? [['original', '使用原视频声音']] : []),
+      ...(isOriginal ? [['original', '使用原视频声音']] : []),
       ...voices.map((x) => [x.id, x.name]),
       ['mute', '无声 · 仅字幕'],
     ],
@@ -1296,7 +1384,7 @@ function creation() {
   )
   d.reference = select(
     'reference',
-    [['', '选择参考视频（可选）'], ...videos.map((x) => [x.id, x.name])],
+    [['', '选择参考视频（可选）'], ...[...videos, ...clips].map((x) => [x.id, x.name])],
     d.reference,
   )
   const v = get(d.reference),
@@ -1310,7 +1398,8 @@ function creation() {
       button(d.visual === v.id ? '已用作画面' : '用作画面', () => {
         if (d.visual !== v.id) {
           delete d.cuts
-          d.seconds = '10'
+          d.seconds = startLength(v)
+          startShape(d, v)
         }
         d.visual = v.id
         creation()
@@ -1331,6 +1420,7 @@ function creation() {
 for (const k of fields)
   $(k).oninput = () => {
     if (k === 'script') remember(draft())
+    if (k === 'orientation') delete draft().shapes // chosen by hand, so it stays
     draft()[k] = $(k).value
     checkpoints(draft())
     $('renderRights').checked = false
@@ -1504,7 +1594,7 @@ async function shoot() {
       const mime = chunks[0]?.type || rec.mimeType
       try {
         const name = '跟拍-' + Date.now() + (mime.includes('mp4') ? '.mp4' : '.webm')
-        add('video', new File(chunks, name, { type: mime }))
+        movieForm(new File(chunks, name, { type: mime }))
       } catch {
         failed()
       }
@@ -1562,8 +1652,9 @@ async function generate() {
   if (d.speaker !== 'mute' && (!audio || audio.role !== active ||
       audio.kind !== (d.speaker === 'original' ? 'video' : 'voice')))
     throw Error('所选音轨不可用，请重新选择或明确选择无声。')
-  if (!d.script.trim() && !(d.font === 'off' && d.speaker === 'original' && get(d.visual)?.kind === 'video'))
-    throw Error('请填写文案，或选择原视频声音并关闭字幕。')
+  const clip = visual.kind === 'video' && visual.design
+  if (!d.script.trim() && !(d.font === 'off' && visual.kind === 'video' && d.speaker === (clip ? 'mute' : 'original')))
+    throw Error('请填写文案，或选择' + (clip ? '无声' : '原视频声音') + '并关闭字幕。')
   if (
     (!d.cuts && !Number.isInteger(+d.seconds)) ||
     +d.seconds < 1 ||
@@ -1654,7 +1745,7 @@ async function generate() {
       kind: 'job',
       visual: visual.id,
       metrics,
-      name: d.script.trim().slice(0, 40) || '原片剪辑',
+      name: d.script.trim().slice(0, 40) || (clip ? 'AI 视频剪辑' : '原片剪辑'),
       script: d.script,
       recipe: editSettings(d),
       created: Date.now(),
@@ -1678,7 +1769,7 @@ async function generate() {
       $('sheetTitle').textContent = '成片试映'
       status.textContent = '尚未保存。请回放核对画面、声音和字幕。'
       hint.textContent = visual.kind === 'image' ? '静态图文，人物没有口型动作。'
-        : audio === visual ? '保留原片同期声。' : audio ? '替换声音不会改变原片口型。' : '本次导出无声。'
+        : audio === visual ? '保留原片同期声。' : audio ? '替换声音不会改变画面中的口型。' : '本次导出无声。'
       progress.remove()
       const keep = await new Promise((resolve) => {
         const savePreview = button('保存这版', () => resolve(true), 'primary')
@@ -1868,13 +1959,22 @@ function settings() {
       () => {
         const confirmed = records
         const films = localStorage.getItem('artip-film')
+        const clips = localStorage.getItem('artip-agnes-videos'), waiting = videoTasks().length + (videoPending ? 1 : 0)
+        const made = videoTasks().filter((task) => madeHere(task.model))
         ask(
           '清空 ArtIP 数据',
-          '此浏览器中的全部角色、素材、作品和设置将被删除，音色停用记录也会清除。请先导出备份。',
+          '此浏览器中的全部角色、素材、作品和设置将被删除，音色停用记录也会清除。请先导出备份。' +
+            (waiting ? '还有 ' + waiting + ' 个 AI 视频任务没有取回，清空后不能再从这里取回，备份也不包含它们。' : ''),
           async () => {
             await deleteSnapshot(confirmed)
+            // Clips that this Mac made lie outside of the browser until they are saved.
+            await Promise.all(made.map((task) => dropClip(task).catch(() => {})))
             if (films === localStorage.getItem('artip-film'))
               localStorage.removeItem('artip-film')
+            if (clips === localStorage.getItem('artip-agnes-videos'))
+              localStorage.removeItem('artip-agnes-videos')
+            for (const name of ['text', 'image', 'video'])
+              localStorage.removeItem('artip-agnes-' + name + '-model')
 
             drafts.clear()
             active = null
@@ -1886,7 +1986,48 @@ function settings() {
       },
       'danger',
     ),
+    ...(studio?.provider === 'agnes' ? [button('Agnes 模型', () => agnesModelSheet())] : []),
   )
+}
+
+async function agnesModelSheet() {
+  const key = show('Agnes 模型', el('p', 'meta', '正在读取 Agnes 当前可用的模型…'))
+  try {
+    const res = await fetch('/artip/api/agnes/models', {
+      credentials: 'omit', redirect: 'error', cache: 'no-store',
+    })
+    const data = await res.json().catch(() => ({}))
+    if (key !== token) return
+    if (!res.ok) throw Error(data.error || (res.status === 404 ? '本机工作室现在使用 OpenAI，没有 Agnes 模型可选。'
+      : '本机工作室没有返回模型名单，请稍后再试。'))
+    // Claude may have taken over the text and this Mac the videos. Another model
+    // for them would change nothing.
+    const taken = [studio?.claude && 'text', studio?.localVideo && 'video']
+    const kinds = ['text', 'image', 'video'].filter((kind) => !taken.includes(kind))
+    const models = (Array.isArray(data.models) ? data.models : []).filter((m) => !taken.includes(m.kind))
+    const names = { text: '文本', decision: '决策', image: '图像', video: '视频', other: '其他' }
+    const pick = (kind) => { try { return localStorage.getItem('artip-agnes-' + kind + '-model') || '' } catch { return '' } }
+    const choose = (kind, id) => { try { localStorage.setItem('artip-agnes-' + kind + '-model', id) } catch {} ; labelStudio(); return agnesModelSheet() }
+    const chosen = kinds.filter((kind) => pick(kind)).map((kind) => names[kind] + '：' + pick(kind)).join(' · ')
+    body.replaceChildren(
+      el('p', 'meta', '名单来自 Agnes 当前可用的模型。新出现的模型未经 ArtIP 测试。'),
+      el('p', 'meta', chosen ? '当前选择：' + chosen + '。非默认模型可能扣除账户余额，以 Agnes 账单为准。' : '当前未另选，使用默认模型：' + kinds.map(agnesModel).join(' / ') + '。'),
+      ...models.map((m) => {
+        const row = el('p', '', (names[m.kind] || m.kind || '其他') + ' · ' + m.id)
+        if (kinds.includes(m.kind))
+          row.append(button(pick(m.kind) === m.id ? '已选' : '设为' + names[m.kind] + '模型', () => choose(m.kind, m.id)))
+        return row
+      }),
+      el('p', 'meta', '选择会保存在这个浏览器，只改变本机 Agnes 请求的模型；' + (studio?.claude ? '文案和剪辑要求由 Claude 处理，' : '文本模型仅用于剪辑要求解析，') + '图像模型用于生成形象/静态设计，' + (studio?.localVideo ? '视频由这台 Mac 上的 LTX-2.5 生成。' : '视频模型用于“AI 生成视频”。')),
+      button('清除模型选择', () => { for (const kind of ['text', 'image', 'video']) { try { localStorage.removeItem('artip-agnes-' + kind + '-model') } catch {} } labelStudio(); return agnesModelSheet() }),
+      button('刷新', agnesModelSheet),
+      button('返回账号设置', settings),
+    )
+  } catch (e) {
+    if (key !== token) return
+    show('Agnes 模型', el('p', 'error', e instanceof TypeError ? '本机工作室没有回应，请检查它是否仍在运行。' : e.message),
+      button('返回账号设置', settings))
+  }
 }
 
 const backupHeaderLimit = 16 * 1024 * 1024
@@ -1950,7 +2091,7 @@ function backup(snapshot = records) {
       'tip',
       '备份包含角色、原始素材、成片、已保存草稿和昵称。' +
         (paired ? '含 WAV 母带的备份需要支持母带的版本恢复。' : '') +
-        '未保存的编辑和本机音色使用设置不会导出。换设备或清空全部数据后，停用设置不再生效。文件未加密，请妥善保管。恢复会跳过已有记录，已有角色的草稿不会合并。',
+        '未保存的编辑和本机音色使用设置' + (videoTasks().length ? '，以及未取回的 AI 视频任务' : '') + '不会导出。换设备或清空全部数据后，停用设置不再生效。文件未加密，请妥善保管。恢复会跳过已有记录，已有角色的草稿不会合并。',
     ),
     download(
       url,
@@ -2084,12 +2225,21 @@ async function restore(file) {
         })
       }
       item.role = role
-      if (kind === 'image' && row.design === true) item.design = true
+      item.blob = file.slice(offset, offset + size, mime)
+      if (['image', 'video'].includes(kind)) {
+        // Earlier versions drop the flag of a clip but not the mark in its file.
+        const clip = await generatedMedia(item)
+        if (key !== token) return
+        if (row.design === true || clip) item.design = true
+        if (clip?.native) Object.assign(item, clipFacts(clip))
+        else if (kind === 'video' && item.design && typeof row.native === 'string' && row.native.length <= 80)
+          item.native = row.native
+      }
       if (['image', 'voice'].includes(kind) && typeof row.originalId === 'string' && row.originalId.length <= 64)
         item.originalId = row.originalId
-      if (kind === 'voice' && Number.isFinite(row.clipSeconds) && row.clipSeconds > 0 && row.clipSeconds <= 60)
+      if ((kind === 'voice' || (kind === 'video' && item.design)) &&
+          Number.isFinite(row.clipSeconds) && row.clipSeconds > 0 && row.clipSeconds <= 60)
         item.clipSeconds = row.clipSeconds
-      item.blob = file.slice(offset, offset + size, mime)
       if (kind === 'voice') {
         if (row.synthetic !== undefined && typeof row.synthetic !== 'boolean') invalid()
         const marked = await markedVoice(item.blob)
@@ -2178,6 +2328,7 @@ async function restore(file) {
   close()
   draw()
   toast('已恢复 ' + added + ' 条记录，跳过 ' + (items.length - added) + ' 条已有或已撤下的记录')
+  markOldPictures().catch(() => {})
 }
 
 // Select an original once. The video and its derived assets commit as a single transaction.
@@ -2185,8 +2336,8 @@ function pickMovie() {
   const choose = el(
     'div',
     'split',
-    picker('导入原片', 'video/*', false, (f) => movieForm(f)),
-    picker('拍摄视频', 'video/*', true, (f) => movieForm(f)),
+    picker('导入原片', 'video/*', false, importMovie),
+    picker('拍摄视频', 'video/*', true, importMovie),
   )
   show(
     '用视频创建或复用 IP',
@@ -2197,7 +2348,7 @@ function pickMovie() {
       '使用本人或获授权的视频。自动选取清晰帧并提取 WAV 原声，可手动调整。全部在本机处理。',
     ),
   )
-  for (const x of all('video').filter((v) => get(v.role)?.kind === 'role'))
+  for (const x of all('video').filter((v) => !v.design && get(v.role)?.kind === 'role'))
     body.append(
       button(
         get(x.role).name + ' · ' + x.name,
@@ -2657,7 +2808,7 @@ async function captureFrame(m, movie) {
   const ctx = canvas.getContext('2d')
   if (!movie) ctx.drawImage(m, 0, 0)
   else {
-    const notReady = '当前画面尚未就绪，请播放原片并暂停后再提取。'
+    const notReady = '当前画面尚未就绪，请播放视频并暂停后再提取。'
     if (!ctx || !canvas.width || !canvas.height || m.seeking) throw Error(notReady)
     // A metadata-only preview can still be awaiting its first drawable
     // frame. Snapshot the paused timestamp before any asynchronous work.
@@ -2795,9 +2946,11 @@ function checkpoints(d) {
         : androidApp
           ? '改稿后点离线配音，按新文案朗读。口型不会自动改变。'
           : '使用所选音轨。修改字幕不会改变声音或嘴形。')
-  $('sourceTools').hidden = $('manualCuts').hidden =
-    get(d.visual)?.kind !== 'video'
-  $('matchSource').hidden = (!androidApp && !imageStudioAvailable) || get(d.visual)?.kind !== 'video'
+  const film = get(d.visual), clip = film?.kind === 'video' && !!film.design
+  $('manualCuts').hidden = film?.kind !== 'video'
+  $('manualCuts').textContent = clip ? '按画面手动分句剪辑' : '按原片手动分句剪辑'
+  $('sourceTools').hidden = film?.kind !== 'video' || clip
+  $('matchSource').hidden = (!androidApp && !imageStudioAvailable) || $('sourceTools').hidden
   $('cutInfo').replaceChildren()
   $('seconds').readOnly = !!d.cuts
   if (d.cuts) {
@@ -2807,14 +2960,14 @@ function checkpoints(d) {
         'meta',
         '按行对应 ' +
           d.cuts.length +
-          ' 段原片，共 ' +
+          (clip ? ' 段画面，共 ' : ' 段原片，共 ') +
           d.seconds +
           ' 秒。每行一个片段。',
       ),
       button('调整片段', () => cutSheet(d.cuts)),
       button('退出分段', () => {
         delete d.cuts
-        d.seconds = '10'
+        d.seconds = startLength(film)
         creation()
       }),
     )
@@ -3209,11 +3362,12 @@ function cutSheet(cuts, source) {
   sync()
   for (const r of rows) r.chk.onchange = sync
   show(
-    '按字幕剪原片',
+    video.design ? '按字幕剪画面' : '按字幕剪原片',
     el(
       'p',
       'meta',
-      '取消勾选会同时移除该句的画面和原声。只拼接勾选的时间段，句间空白不保留。应用后将替换当前文案，保留原文件。',
+      (video.design ? '取消勾选会移除该句的画面。' : '取消勾选会同时移除该句的画面和原声。') +
+        '只拼接勾选的时间段，句间空白不保留。应用后将替换当前文案，保留原文件。',
     ),
     status,
     ...rows.map((r) => r.node),
@@ -3226,10 +3380,12 @@ function cutSheet(cuts, source) {
         if (count < 30 || count > 1800) throw Error('请保留 1 至 60 秒内容')
         const text = spans.map((x) => x.text).join('\n')
         if (text.length > 2000) throw Error('所选字幕超过 2000 字')
+        if (d.visual !== video.id) startShape(d, video)
         d.visual = video.id
         d.cuts = spans
         d.seconds = String(Number((count / 30).toFixed(4)))
-        d.speaker = 'original'
+        if (!video.design) d.speaker = 'original'
+        else if (d.speaker === 'original') d.speaker = 'mute'
         writeText(text)
         close()
         creation()
@@ -3308,7 +3464,7 @@ function manualCuts() {
   redraw()
   const copy = el('textarea')
   copy.rows = 4
-  copy.placeholder = '按原片顺序每行写一句，下一步可选择保留的内容。'
+  copy.placeholder = '按画面顺序每行写一句，下一步可选择保留的内容。'
   copy.maxLength = 2000
   copy.spellcheck = false
   copy.value = d.script
@@ -3358,18 +3514,19 @@ function checkCut(d) {
   if (!d.cuts) return
   const lines = d.script.split('\n')
   if (lines.length !== d.cuts.length || (lines.some((s) => !s.trim()) &&
-      !(d.cuts.length === 1 && d.font === 'off' && d.speaker === 'original')))
+      !(d.cuts.length === 1 && d.font === 'off' &&
+        d.speaker === (get(d.visual)?.design ? 'mute' : 'original'))))
     throw Error('请保持一行对应一句。删句请点“调整片段”。')
   if (get(d.visual)?.kind !== 'video') throw Error('分段剪辑需要原视频')
 }
 function runRender() {
-  const d = draft()
+  const d = draft(), film = get(d.visual)?.kind === 'video', clip = film && get(d.visual).design
   if (typeof imageStudioAvailable !== 'undefined' && imageStudioAvailable &&
-      get(d.visual)?.kind === 'video' && directionText(d).trim() &&
+      film && !clip && directionText(d).trim() &&
       appliedDirections.get(d) !== renderSnapshot(d))
     throw Error('有未核对的导演要求。请在镜头页解析并应用，或清空要求后按手动设置剪辑。')
-  if (!d.script.trim() && !(d.font === 'off' && d.speaker === 'original' && get(d.visual)?.kind === 'video'))
-    throw Error('请填写文案，或选择原视频声音并关闭字幕。')
+  if (!d.script.trim() && !(d.font === 'off' && film && d.speaker === (clip ? 'mute' : 'original')))
+    throw Error('请填写文案，或选择' + (clip ? '无声' : '原视频声音') + '并关闭字幕。')
   if (!get(d.visual)) throw Error('请先选择形象或视频')
   if (!$('renderRights').checked) throw Error('请核对内容并确认授权')
   const issue = voiceIssue(d, get(d.speaker))
@@ -3679,8 +3836,9 @@ document.addEventListener('click', async (e) => {
 const androidApp = location.origin === 'https://appassets.androidplatform.net'
 const cloudAvailable = false
 const imageStudioAvailable = location.origin === 'http://127.0.0.1:18299'
-const offlineCopy = imageStudioAvailable
-  ? '选择解析剪辑时，会把导演提示和拍摄要求发送给 OpenAI。点击生成时会发送图片描述给 OpenAI。静态造型设计还会发送头部参考和生成图以检查画面。'
+// labelStudio() replaces this text with one that names the provider.
+let offlineCopy = imageStudioAvailable
+  ? '解析剪辑和生成图片会把填写的内容发给本机工作室配置的外部 AI 服务。服务名称读取后显示在这里。'
   : '当前仅使用本机工具，文案不会发送到云端。'
 let stage = 0
 const modeNames = {
@@ -3714,7 +3872,9 @@ function setStage(n, scroll = true) {
       el('b', '', '导出设置'),
       button('改文案', () => setStage(0)),
     ),
-    el('p', 'summary', d.script || (d.font === 'off' && d.speaker === 'original' ? '原片同期声 · 无字幕' : '还没有文案，请返回第一步输入。')),
+    el('p', 'summary', d.script || (d.font === 'off' && d.speaker === 'original' ? '原片同期声 · 无字幕'
+      : d.font === 'off' && d.speaker === 'mute' && v?.kind === 'video' && v.design ? 'AI 生成画面 · 无声无字幕'
+        : '还没有文案，请返回第一步输入。')),
     el(
       'small',
       '',
@@ -3729,13 +3889,13 @@ function setStage(n, scroll = true) {
   if (n === 3 && directionText(d).trim()) {
     const applied = appliedDirections.get(d) === renderSnapshot(d)
     $('recap').append(el('p', 'tip', applied ? '已应用核对过的原片剪辑设置。' :
-      '导演提示尚未执行。仅作拍摄参考的内容不会改变原片或照片。'), el('p', 'meta', directionText(d)))
+      '导演提示尚未执行。仅作拍摄参考的内容不会改变画面。'), el('p', 'meta', directionText(d)))
   }
   if (n === 3 && v) {
     const clip = media(v.kind, src(v), v.name)
     if (v.kind === 'video' && d.speaker !== 'original')
       clip.defaultMuted = clip.muted = true
-    $('recap').append(el('p', 'meta', '原素材核对，未应用剪辑、字幕或混音。'), clip)
+    $('recap').append(el('p', 'meta', (v.design ? 'AI 生成的画面' : '原素材核对') + '，未应用剪辑、字幕或混音。'), clip)
     if (issue) $('recap').append(el('p', 'riskNote', issue))
     else if (audio?.kind === 'voice' && audio.role === active)
       $('recap').append(el('small', 'meta', '所选音轨 · 单独试听'), media('voice', src(audio)))
@@ -3750,7 +3910,7 @@ $('nextStep').onclick = () => setStage(Math.min(3, stage + 1))
 const legalRows = [
   [
     '使用范围',
-    'ArtIP 由 OpenGodAI 开发。生效日期为 2026 年 12 月 15 日。仅在有权处理素材时使用。你保留原有内容权益，并授权为本次请求进行必要处理。结果可能不准确，请核实后再传播。禁止冒名、诈骗、侵权、绕过审核或移除生成标识。',
+    'ArtIP 由 OpenGodAI 开发。生效日期为 2026 年 12 月 24 日。仅在有权处理素材时使用。你保留原有内容权益，并授权为本次请求进行必要处理。结果可能不准确，请核实后再传播。禁止冒名、诈骗、侵权、绕过审核或移除生成标识。',
   ],
   [
     '本机数据与权限',
@@ -3758,14 +3918,20 @@ const legalRows = [
   ],
   [
     '选择云端处理',
-    cloudAvailable
+    () => cloudAvailable
       ? '仅当你主动选择 DeepSeek 并同意本次请求时，应用才将确认页中的文案、时长和镜头提示经 OpenGodAI 网关发送至 DeepSeek。不传输图片、视频、音轨。拒绝不影响本机编辑。'
       : offlineCopy,
   ],
   [
     '留存和地域',
-    androidApp
+    () => androidApp
       ? '保存文件时，请选择本机位置。若选择云盘，文件将由对应的服务商处理。备份中包含私人素材，请妥善保管。'
+      : imageStudioAvailable
+        ? '本机工作室直接连接 ' + studioName() + (studio?.claude ? ' 和 Claude（Anthropic）' : '') + '，不经过 OpenGodAI 网关，只在内存中记录当日请求次数。对方可能在境外处理并依其政策保留描述、头部参考图和结果。' +
+          (studio?.provider === 'agnes' ? 'Agnes AI 免费服务的内容可能用于改进其产品和模型。' : '') +
+          (studio?.claude ? 'Claude 按所登录账户的隐私设置保留和使用文字，可在 claude.ai 的设置中更改。' : '') +
+          (studio?.localVideo ? 'AI 视频由这台 Mac 上的 LTX-2.5 生成，生成程序不能联网，没有保存的视频在本机保留 7 天，过期的在下次打开 ArtIP 时清理。' : '') +
+          '删除本机内容不会删除第三方副本。未确认处理地域、接收方和合法授权时请勿发送个人信息。'
       : 'OpenGodAI 网关不建立用户作品库，不持久化请求正文、密钥或媒体。为限制滥用，内存中按网络地址摘要记录当日次数。连接涉及 IP 地址、时间和设备网络信息。第三方可能在境外处理并依其政策保留日志、文本和结果。删除本机内容不会删除第三方副本。未确认处理地域、接收方和合法授权时请勿发送个人信息。',
   ],
   [
@@ -3785,7 +3951,7 @@ function legal() {
   show(
     '隐私与用户协议',
     ...legalRows.map(([title, copy]) =>
-      el('div', 'policy', el('b', '', title), el('p', 'meta', copy)),
+      el('div', 'policy', el('b', '', title), el('p', 'meta', typeof copy === 'string' ? copy : copy())),
     ),
     button('关闭', close, 'primary'),
   )
@@ -3804,10 +3970,12 @@ function consent(text) {
   return { box, node: el('label', 'consent', box, text) }
 }
 async function request(data, signal) {
-  if (!cloudAvailable || data.consent !== true) throw Error('本次请求未获授权，未发送文案。')
+  const helper = assistant(), local = helper === 'Claude'
+  if (!helper || data.consent !== true) throw Error('本次请求未获授权，未发送文案。')
   const headers = {
     'Content-Type': 'application/json',
-    'X-ArtIP-Consent': '2026-12-14',
+    'X-ArtIP-Consent': local ? 'claude-editor-v1' : '2026-12-14',
+    ...(local ? { 'X-ArtIP-Claude-Model': studio.claude } : {}), // the one that the sheet names
   }
 
   let res
@@ -3825,14 +3993,19 @@ async function request(data, signal) {
     })
   } catch (e) {
     if (e.name === 'AbortError') throw e
-    throw Error('DeepSeek 暂时无法连接。文案仍在本机，可以继续编辑。')
+    throw Error((local ? '本机工作室没有回应。' : 'DeepSeek 暂时无法连接。') + '文案仍在本机，可以继续编辑。')
   }
 
   const result = await res
     .json()
     .catch(() => ({ error: '云端响应格式错误，请检查网络。' }))
-  if (!res.ok || result?.error) throw Error('服务暂不可用，原稿已保留。')
+  if (!res.ok || result?.error) throw Error((local && result?.error || '服务暂不可用，') + '原稿已保留。')
   return result
+}
+// Who helps with the text: DeepSeek behind the public gateway, Claude through the
+// local studio, or nobody.
+function assistant() {
+  return cloudAvailable ? 'DeepSeek' : studio?.claude ? 'Claude' : ''
 }
 function directions(d) {
   return instructions
@@ -3863,7 +4036,8 @@ function checkedVerdict(out) {
   return { decision: out.decision, result: out.decision === 'block' ? '' : out.result, risks: out.risks }
 }
 function aiSheet(mode) {
-  if (!cloudAvailable) return toast(offlineCopy)
+  const helper = assistant()
+  if (!helper) return toast(offlineCopy)
   const d = draft()
   const input = el('textarea')
   input.rows = 5
@@ -3871,9 +4045,9 @@ function aiSheet(mode) {
   input.spellcheck = false
   input.placeholder = '输入主题、受众和具体需求…'
   input.value = d.script
-  const granted = consent(
-    '本人已成年，同意将上方文字、时长和下列镜头提示经 OpenGodAI 网关发送给 DeepSeek 处理本次请求。',
-  )
+  const granted = consent('本人已成年，同意将上方文字、时长和下列镜头提示' + (helper === 'Claude'
+    ? '发送给 Claude（Anthropic）处理本次请求，占用本机登录的 Claude 账户用量。'
+    : '经 OpenGodAI 网关发送给 DeepSeek 处理本次请求。'))
   const notes = directions(d), owner = active, snapshot = renderSnapshot(d)
   const page = tab, step = stage
   const currentView = (id) => id === token && owner === active && tab === page && stage === step
@@ -3888,18 +4062,19 @@ function aiSheet(mode) {
     }
   }
   input.oninput = () => { granted.box.checked = false }
+  const terms = button('查看隐私协议', legal)
   const key = show(
     modeNames[mode],
-    el('p', 'model', 'DeepSeek · Flash'),
+    el('p', 'model', helper === 'Claude' ? 'Claude · ' + studio.claude : 'DeepSeek · Flash'),
     input,
     el('p', 'meta', notes || '没有附加镜头提示'),
     granted.node,
-    button('查看隐私协议', legal),
+    terms,
   )
   const abort = new AbortController()
   watch(key, abort)
   const submit = button(
-    '确认并请求 DeepSeek',
+    '确认并请求 ' + helper,
     async () => {
       if (!currentView(key)) return
       if (!validDraft()) staleData()
@@ -3907,8 +4082,9 @@ function aiSheet(mode) {
         throw Error('请填写内容并确认本次处理')
       if (mode !== 'review' && [input.value, notes, input.value + '\n' + notes].some(severe))
         throw Error('输入包含高风险内容，请先复核和修改。')
-      input.readOnly = granted.box.disabled = true
-      submit.textContent = 'DeepSeek 处理中…'
+      // Another sheet would end the request.
+      input.readOnly = granted.box.disabled = terms.disabled = true
+      submit.textContent = helper + ' 处理中…'
       try {
         let response
         try {
@@ -3970,7 +4146,7 @@ function aiSheet(mode) {
         if (!['review', 'title', 'storyboard'].includes(mode))
           body.append(
             button(
-              mode === 'director' ? '采用导演提示' : '采用为文案',
+              mode !== 'director' ? '采用为文案' : d.director?.trim() ? '替换现有导演提示' : '采用导演提示',
               () => {
                 if (!ready()) return
                 if (mode === 'director') {
@@ -4004,36 +4180,103 @@ function aiSheet(mode) {
           }),
         )
       } finally {
-        input.readOnly = granted.box.disabled = false
+        input.readOnly = granted.box.disabled = terms.disabled = false
         granted.box.checked = false
-        submit.textContent = '确认并请求 DeepSeek'
+        submit.textContent = '确认并请求 ' + helper
       }
     },
     'primary',
   )
   body.append(submit)
 }
+// The studio process decides the provider. Until it answers, no model is named
+// and the Agnes entries stay hidden.
+let studio = null
 if (cloudAvailable) {
   $('inspire').onclick = () => aiSheet('write')
   document.querySelectorAll('[data-mode]').forEach((b) => {
     b.onclick = () => aiSheet(b.dataset.mode)
   })
-} else {
-  $('inspire').querySelector('span').replaceChildren(
-    '文案模板', el('small', '', '本机填写与修改'),
-  )
-  $('inspire').onclick = templateSheet
-  $('templates').hidden = true
-  document.querySelectorAll('.airow, [data-mode]').forEach((b) => (b.hidden = true))
-  $('script').placeholder = '写下主题、粘贴口播稿或选择文案模板…'
-  $('director').placeholder = '写下节奏、运镜或表演要求…'
+} else showAssistant()
+// Without a service for the text the templates take the place of its entries.
+function showAssistant() {
+  const helper = assistant(), ask = (mode) => () => withStudio(() => aiSheet(mode))
+  $('inspire').querySelector('span').replaceChildren(helper ? '灵感成稿' : '文案模板',
+    el('small', '', helper ? helper + ' 创作' : '本机填写与修改'))
+  on($('inspire'), helper ? ask('write') : templateSheet)
+  $('templates').hidden = !helper
+  document.querySelectorAll('.airow, [data-mode]').forEach((b) => {
+    b.hidden = !helper
+    if (b.dataset.mode) on(b, ask(b.dataset.mode))
+  })
+  // A cached page of an earlier version has no element for the name.
+  if (helper) $('semantic').querySelector('span').textContent = helper + ' 语境复核'
+  $('script').placeholder = helper ? '写下主题或粘贴口播稿，也可以请 ' + helper + ' 起草…' : '写下主题、粘贴口播稿或选择文案模板…'
+  $('director').placeholder = '写下节奏、运镜或表演要求' + (helper ? '，或让 ' + helper + ' 编排…' : '…')
 }
 if (imageStudioAvailable) {
   $('directionTools').hidden = false
-  on($('planDirections'), directionSheet)
-  on($('designDirections'), () => withRole(() => sceneSheet(true)))
+  on($('planDirections'), () => withStudio(directionSheet))
+  on($('designDirections'), () => withStudio(() => withRole(() => sceneSheet(true))))
   $('imageStudio').hidden = false
-  $('imageStudio').onclick = () => withRole(imageSheet)
+  on($('imageStudio'), () => withStudio(() => withRole(imageSheet)))
+  on($('videoStudio'), () => withStudio(() => withRole(videoSheet)))
+  readStudio().catch(() => {})
+}
+async function readStudio() {
+  const res = await fetch('/artip/api/studio', { credentials: 'omit', redirect: 'error', cache: 'no-store' })
+  if (!res.ok) throw Error()
+  studio = await res.json()
+  labelStudio()
+}
+// The process may have been restarted with another provider since the page was
+// opened. Nothing is sent to a provider that the page has not named yet.
+async function withStudio(open) {
+  const named = studio?.provider, claude = studio?.claude, local = !!studio?.localVideo
+  try {
+    await readStudio()
+  } catch {
+    throw Error('无法确认本机工作室使用的 AI 服务，请检查它是否仍在运行。')
+  }
+  if (claude && !studio.claude)
+    throw Error('本机工作室不再接入 Claude，文案助手已关闭，剪辑要求改由 ' + studioName() + ' 解析。')
+  if (studio.provider !== named || studio.claude !== claude || !!studio.localVideo !== local)
+    throw Error('本机工作室现在使用 ' + studioName() + (studio.claude ? '，文字由 Claude（' + studio.claude + '）处理' : '') +
+      (studio.localVideo ? '，视频由这台 Mac 上的 LTX-2.5 生成' : '') + '，请核对页面说明后再试一次。')
+  return open()
+}
+function studioName() {
+  return studio ? (studio.provider === 'agnes' ? 'Agnes AI' : 'OpenAI') : '本机工作室配置的外部 AI 服务'
+}
+function agnesModel(kind) {
+  if (studio?.provider !== 'agnes') return ''
+  try {
+    return localStorage.getItem('artip-agnes-' + kind + '-model') || studio.models[kind]
+  } catch { return studio.models[kind] }
+}
+// A request asks for the provider and model that its sheet named when it was
+// opened. The studio refuses it after a restart with another provider.
+function studioRequest(kind) {
+  if (kind === 'text' && studio?.claude) return { 'X-ArtIP-Provider': 'claude' }
+  const model = agnesModel(kind)
+  return { 'X-ArtIP-Provider': studio?.provider || '', ...(model ? { 'X-ArtIP-Agnes-Model': model } : {}) }
+}
+function labelStudio() {
+  const agnes = studio?.provider === 'agnes', local = studio?.localVideo, waiting = videoTasks().length
+  $('imageModel').textContent = (agnes ? agnesModel('image') : 'GPT-Image-2.6') + ' · 用文字生成图片'
+  $('videoStudio').hidden = !agnes && !local
+  if (agnes || local) $('videoModel').textContent = (local ? 'LTX-2.5' : agnesModel('video')) + ' · ' +
+    (waiting ? waiting + ' 个任务待取回' : local ? '在这台 Mac 上生成' : '用文字生成视频')
+  const terms = agnes ? '免费服务的内容可能用于改进其产品和模型，付费模型会扣除账户余额。' : '按 API 用量计费。'
+  const claude = studio?.claude && 'Claude（Anthropic），占用本机登录的 Claude 账户用量。'
+  $('directionCopy').textContent = '按原片剪辑，保留真人和同期声。点击解析会把导演提示与拍摄要求发给 ' +
+    (claude || studioName() + '，' + terms) + '文案、音视频留在本机。'
+  offlineCopy = (claude ? '文案助手和解析剪辑会把文案、时长、导演提示和拍摄要求发给 ' + claude + '生成图片'
+    : '解析剪辑会把导演提示和拍摄要求发给 ' + studioName() + '。生成图片') + (agnes && !local ? '或视频' : '') +
+    '会' + (claude ? '把描述发给 ' + studioName() : '发送描述') + '，静态造型设计还会发送裁剪的头部参考和生成图。' + terms +
+    (local ? 'AI 视频由这台 Mac 生成，' + (claude ? '只有请 Claude 改写时才发送描述。' : '描述不会发送。') : '') +
+    (claude ? '音视频留在本机。' : '其余文案和音视频留在本机。')
+  showAssistant()
 }
 
 // A plan applies only to the exact draft and selected footage that were reviewed.
@@ -4083,10 +4326,10 @@ function plannedEdit(items, text, d) {
 async function directionSheet() {
   const d = draft(), text = directionText(d)
   if (!text.trim()) throw Error('请填写导演提示或镜头要求。')
-  if (get(d.visual)?.kind !== 'video') throw Error('请先选用真实原片。')
+  if (get(d.visual)?.kind !== 'video' || get(d.visual).design) throw Error('请先选用真实原片。')
   const snapshot = renderSnapshot(d)
   const controller = new AbortController()
-  const key = show('核对原片剪辑要求', el('p', 'tip', '正在逐项核对，原稿保持不变…'))
+  const key = show('核对原片剪辑要求', el('p', 'tip', '正在逐项核对，原稿保持不变。较长的要求可能需要一两分钟…'))
   cleanup = () => controller.abort()
   const valid = () => token === key && draft() === d && snapshot === renderSnapshot(d)
   try {
@@ -4095,7 +4338,9 @@ async function directionSheet() {
     if (!items) {
       const res = await fetch('/artip/api/directions', {
         method: 'POST', credentials: 'omit', redirect: 'error', signal: controller.signal,
-        headers: { 'Content-Type': 'text/plain;charset=UTF-8', 'X-ArtIP-Consent': 'openai-directions-v1' },
+        headers: {
+          'Content-Type': 'text/plain;charset=UTF-8', 'X-ArtIP-Consent': 'openai-directions-v1', ...studioRequest('text'),
+        },
         body: text,
       })
       items = await res.json()
@@ -4134,7 +4379,7 @@ async function directionSheet() {
   } catch (e) {
     if (key === token) {
       body.replaceChildren()
-      error(e)
+      error(e instanceof TypeError ? Error('本机工作室没有回应，请检查它是否仍在运行。') : e)
     }
   }
 }
@@ -4215,6 +4460,8 @@ function sceneSheet(fromDirector = false) {
   if (fromDirector) prompt.value = directionText(d)
   const status = el('p', 'tip')
   status.setAttribute('role', 'status')
+  const grant = consent('我已取得画面中人物的授权，同意将头部裁剪图、描述和生成图发送给 ' + studioName() + ' 处理。')
+  const asked = studioRequest('image')
   let photo, x, y, revision = 0, busy = false
   const paint = () => {
     if (!photo || busy) return
@@ -4240,6 +4487,7 @@ function sceneSheet(fromDirector = false) {
     const id = ++revision
     photo?.close()
     photo = null
+    grant.box.checked = false
     frame.width = 0
     crop.hidden = submit.disabled = true
     try {
@@ -4270,6 +4518,7 @@ function sceneSheet(fromDirector = false) {
     const settings = custom.selected()
     const description = [text, ...settings.map(r => r.label + '：' + r.value)].filter(Boolean).join('\n')
     if (!description || description.length > 2000 || severe(description)) throw Error('请填写场景，合计最多 2000 字。')
+    if (!grant.box.checked) throw Error('请先确认人物授权和本次发送。')
     const regions = ['五官','表情','口形','发型'].filter(k =>
       description.split(/[；，。\n]/).some(line => {
         const value = line.split(k + '：')[1]?.trim()
@@ -4284,15 +4533,18 @@ function sceneSheet(fromDirector = false) {
     const lock = (value) => {
       busy = value
       custom.panel.inert = value
-      for (const field of [select, width, height, top, prompt]) field.disabled = value
+      for (const field of [select, width, height, top, prompt, grant.box]) field.disabled = value
     }
+    grant.box.checked = false
     lock(true)
     body.querySelector('.error')?.remove()
     status.textContent = '正在生成，关闭后已发出的请求仍可能计费。'
     try {
       const result = await fetch('/artip/api/images/scene', {
         method: 'POST', credentials: 'omit', redirect: 'error', signal: controller.signal,
-        headers: { 'Content-Type': 'application/json', 'X-ArtIP-Consent': 'openai-scene-v2' },
+        headers: {
+          'Content-Type': 'application/json', 'X-ArtIP-Consent': 'openai-scene-v2', ...asked,
+        },
         body: JSON.stringify({ prompt: description, regions, top: +top.value, crop: crop.toDataURL().split(',')[1] }),
       })
       if (!result.ok) throw Error((await result.json()).error || '生成失败，请检查用量。')
@@ -4303,7 +4555,11 @@ function sceneSheet(fromDirector = false) {
         return
       }
       if (renderSnapshot(d) !== snapshot || recordMetadata(get(selected.id)) !== recordMetadata(selected)) staleData()
-      add('image', new File([blob], 'AI场景-' + Date.now() + '.png', { type: blob.type }), null, { voice: voice?.id })
+      add('image', new File([blob], 'AI场景-' + Date.now() + '.png', { type: blob.type }), null, {
+        voice: voice?.id,
+        note: '静态设计稿已通过自动检查。' + (voice ? '保存后选用同一原片的参考音频，口形不随音轨变化。'
+          : '未找到配对原声，将按无声保存。') + '请核对人物和场景。',
+      })
     } catch (err) {
       if (token === sheetKey) error(err instanceof TypeError ? Error('连接中断，请先检查用量。') : err)
     } finally {
@@ -4317,13 +4573,15 @@ function sceneSheet(fromDirector = false) {
     el('div', 'split', el('label', '', '头部宽度', width), el('label', '', '头部高度', height)),
     el('label', '', '成图中头部位置 · 从上到下', top), crop,
     custom.panel, el('label', '', '补充场景要求', prompt),
-    el('p', 'tip', 'Sunburst 静态设计稿 · 通过上方设置指定五官、表情、口形或发型时允许重绘对应区域，可能改变相貌。生成和比例检查会把裁剪的头部参考、描述和生成图发给 OpenAI，分别按 API 用量计费。原视频与声音留在本机。保存前请核对人物与环境。'),
-    status, submit)
+    el('p', 'tip', (agnesModel('image') || 'Sunburst') + ' 静态设计稿 · 通过上方设置指定五官、表情、口形或发型时允许重绘对应区域，可能改变相貌。生成和比例检查会把裁剪的头部参考、描述和生成图发给 ' + studioName() +
+      (agnesModel('image') ? '，免费服务的内容可能用于改进其产品和模型，付费模型会扣除账户余额。' : '，分别按 API 用量计费。') + '原视频与声音留在本机。保存前请核对人物与环境。'),
+    grant.node, status, submit)
   cleanup = () => { revision++; photo?.close() }
   select.onchange()
 }
 
 function imageSheet() {
+  const agnes = agnesModel('image'), asked = studioRequest('image')
   const prompt = el('textarea')
   prompt.maxLength = 2000
   prompt.rows = 4
@@ -4331,7 +4589,7 @@ function imageSheet() {
   prompt.placeholder = '例如，一只背着小邮包的水獭，水彩插画，浅色背景'
   const model = el('select')
   model.append(new Option('Sunburst · 细节刻画', 'sunburst'), new Option('Flare · 快速试稿', 'flare'))
-  const grant = consent('我同意将本次描述发送至 OpenAI，并使用 API 额度生成一张图片。')
+  const grant = consent('我同意将本次描述发送给 ' + studioName() + (agnes ? ' 生成一张图片。' : '，并使用 API 额度生成一张图片。'))
   const status = el('p', 'tip')
   status.setAttribute('role', 'status')
   const submit = button('生成并预览', async () => {
@@ -4351,7 +4609,9 @@ function imageSheet() {
         signal: control.signal,
         credentials: 'omit',
         redirect: 'error',
-        headers: { 'Content-Type': 'text/plain;charset=UTF-8', 'X-ArtIP-Consent': 'openai-image-v1' },
+        headers: {
+          'Content-Type': 'text/plain;charset=UTF-8', 'X-ArtIP-Consent': 'openai-image-v1', ...asked,
+        },
         body: text,
       })
       if (!response.ok) throw Error((await response.json()).error || '生图失败，请检查用量。')
@@ -4361,8 +4621,9 @@ function imageSheet() {
         if (token === sheetKey) staleData()
         return
       }
-      const name = 'AI生成-' + variant + '-' + Date.now() + '.png'
-      add('image', new File([blob], name, { type: 'image/png' }))
+      const name = 'AI生成-' + (agnes || variant) + '-' + Date.now() + '.png'
+      add('image', new File([blob], name, { type: 'image/png' }), null,
+        { note: 'AI 生成的图片，不是真实拍摄。保存时写入生成标识，用它导出的成片会带可见标识。' })
     } catch (err) {
       if (token === sheetKey) error(err instanceof TypeError ? Error('生图连接中断，请先检查用量。') : err)
     } finally {
@@ -4375,11 +4636,488 @@ function imageSheet() {
   prompt.oninput = model.onchange = reset
   const sheetKey = show('AI 生成形象',
     button('静态造型设计 · 从角色原片选帧', () => sceneSheet()),
-    el('label', '', 'GPT-Image-2.6', model),
+    agnes ? el('p', 'meta', '模型 · ' + agnes) : el('label', '', 'GPT-Image-2.6', model),
     el('label', '', '图片描述', prompt),
-    el('p', 'tip', '1024 × 1024 · 低画质试稿。仅发送文字，请勿填写私密信息。赠金额度用完后可能使用付费余额。'),
+    el('p', 'tip', agnes
+      ? '1024 × 1024 · 仅发送文字，请勿填写私密信息。免费服务的内容可能用于改进其产品和模型，付费模型会扣除账户余额。'
+      : '1024 × 1024 · 低画质试稿。仅发送文字，请勿填写私密信息。按 OpenAI API 用量计费。'),
     grant.node, status, submit)
   prompt.focus()
+}
+
+// A video job runs for minutes at the provider. Only its number and settings
+// are kept here, so closing the sheet or the browser does not lose it.
+const videoTaskStore = 'artip-agnes-videos'
+// US dollars per second on the provider's price page, read on 2026-12-24.
+const videoPrices = {
+  'agnes-video-2.5-flash': { '720P': 0 },
+  'agnes-video-2.5': { '720P': .025, '1080P': .04, '2K': .055 },
+  'agnes-video-3.0-preview': { '1080P': .08 },
+}
+// A submission outlives its sheet. Until it is answered no second one is sent,
+// and what happened is told in the next video sheet.
+let videoPrompt = '', videoPending = false, videoNotice = '', refreshVideos = null
+// The last detailed description with the person's own changes.
+let videoShot = null
+function videoTasks() {
+  try {
+    const rows = JSON.parse(localStorage.getItem(videoTaskStore) || '[]')
+    return Array.isArray(rows) ? rows.filter((x) => Number.isSafeInteger(x?.created) &&
+      [x.id, x.model, x.note, x.seconds].every((v) => v && typeof v === 'string')) : []
+  } catch { return [] }
+}
+function keepVideoTasks(change) {
+  localStorage.setItem(videoTaskStore, JSON.stringify(change(videoTasks())))
+  labelStudio()
+}
+function pause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted()
+    const stop = () => {
+      clearTimeout(id)
+      reject(signal.reason)
+    }
+    const id = setTimeout(() => {
+      signal.removeEventListener('abort', stop)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', stop, { once: true })
+  })
+}
+const madeHere = (model) => model === 'ltx-2.5'
+// LTX-2.5 draws in blocks of 64 pixels. The studio cuts the surplus off.
+const drawnSize = { '720 × 1280': '768 × 1280', '1280 × 720': '1280 × 768' }
+function drawnFacts(measured) {
+  const [size, ...rest] = measured.split(' · ')
+  return drawnSize[size] ? [drawnSize[size], ...rest].join(' · ') + '，裁成 ' + size : measured
+}
+const dropClip = (task) => videoRequest('video-remove', { video_id: task.id, model: task.model })
+// A clip goes to the converter on this computer. Settings go to the model on this
+// computer or to the routes that call Agnes.
+async function videoRequest(path, data, signal, type = 'json') {
+  const clip = data instanceof Blob, here = madeHere(data.model)
+  let reply
+  try {
+    const res = await fetch('/artip/api/' + (clip ? '' : here ? 'ltx/' : 'agnes/') + path, {
+      method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
+      headers: { 'Content-Type': clip ? 'video/mp4' : 'application/json',
+        'X-ArtIP-Consent': clip ? 'local-motion-v1' : here ? 'ltx-video-v1' : 'agnes-video-v1' },
+      body: clip ? data : JSON.stringify(data),
+    })
+    reply = await (res.ok ? res[type]() : res.json())
+    if (res.ok) return reply
+  } catch {
+    throw Object.assign(Error('本机工作室没有完整回应。'), { lost: true })
+  }
+  throw Object.assign(Error(reply?.error || '本机工作室返回了无效结果。'), { retry: reply?.retry === true, code: reply?.code })
+}
+// A full queue is answered without creating a job, so the same request may be
+// sent again. The free queue can stay full for hours, so the waits grow from half
+// a minute to ten. A request that costs money is not sent that much later.
+// After an unclear answer a job may be running: never resend.
+async function submitVideo(data, signal, note) {
+  const free = videoPrices[data.model]?.[data.size] === 0
+  const end = Date.now() + (free ? 6 : .5) * 3600000
+  // Closing the sheet or the page must not cut this call off, or the number
+  // of a job that was created would be lost.
+  const stay = (e) => e.preventDefault()
+  for (let n = 1; ; n++) {
+    let reply
+    try {
+      note('正在提交…')
+      window.addEventListener('beforeunload', stay)
+      reply = await videoRequest('videos', data).finally(() => window.removeEventListener('beforeunload', stay))
+    } catch (err) {
+      if (err.lost)
+        throw Error('与本机工作室的连接中断，任务可能已经创建。请先查看 Agnes 账户记录，再决定是否重新提交。')
+      // Another tab may be submitting while this one waits for its next turn. On
+      // a first try the running request can be this very job, sent before the
+      // page was loaded again.
+      if (err.code === 'busy' && n === 1)
+        throw Error('本机工作室正在提交另一项请求。如果刚才重新载入过页面，任务可能已经创建，请先查看 Agnes 账户记录，再决定是否重新提交。')
+      if (!(err.retry || err.code === 'busy') || signal.aborted) throw err
+      const wait = Math.min(30 * 2 ** (n - 1), 600), next = Date.now() + wait * 1000
+      const over = Error(err.message + '已尝试 ' + n + ' 次，自动重试已到时限，请换个时间再提交。')
+      if (next > end) throw over
+      const why = err.message + (free && err.code === 'video_queue_full' ? '免费队列可能连续几小时都是满的，' : '')
+      for (let left = wait; left > 0; left = Math.ceil((next - Date.now()) / 1000)) {
+        note(why + '已尝试 ' + n + ' 次，' + (left > 90 ? Math.ceil(left / 60) + ' 分钟' : left + ' 秒') + '后自动重试。关闭窗口即停止。')
+        await pause(1000, signal)
+      }
+      if (Date.now() > end) throw over // the computer slept through the wait
+      continue
+    }
+    const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds,
+      note: data.prompt.slice(0, 40), created: Date.now() }
+    try {
+      keepVideoTasks((rows) => [task, ...rows])
+    } catch { task.unsaved = true }
+    return task
+  }
+}
+function videoSheet() {
+  if (studio?.localVideo) return localVideoSheet()
+  const model = agnesModel('video'), control = new AbortController()
+  if (!model) throw Error('本机工作室现在使用 OpenAI，不能生成视频。')
+  const prompt = Object.assign(el('textarea'), { maxLength: 2000, rows: 4, value: videoPrompt,
+    placeholder: '例如，清晨的海边灯塔，海浪拍打礁石，镜头平稳向前推进，自然光' })
+  const seconds = el('select'), ratio = el('select'), size = el('select')
+  for (let n = 4; n <= 12; n++) seconds.add(new Option(n + ' 秒', String(n)))
+  seconds.value = '10'
+  ratio.append(new Option('竖屏 9∶16', '9:16'), new Option('横屏 16∶9', '16:9'))
+  ratio.value = draft().orientation === 'landscape' ? '16:9' : '9:16'
+  const sizes = studio.sizes[model] || studio.sizes['']
+  for (const name of sizes) size.add(new Option(name, name))
+  size.value = sizes[0]
+  const terms = el('span'), grant = consent(terms), price = el('p', 'meta'), status = el('p', 'tip')
+  status.setAttribute('role', 'status')
+  const reset = () => {
+    const rate = videoPrices[model]?.[size.value]
+    videoPrompt = prompt.value
+    grant.box.checked = false
+    price.textContent = '模型 · ' + model + '。' + (rate === undefined ? '没有核对过它的价格，可能扣除账户余额，请先查看 Agnes 价目。'
+      : (rate ? '按 2026 年 12 月 24 日官方标价，本次约 ' + (rate * seconds.value).toFixed(2) + ' 美元，'
+        : '2026 年 12 月 24 日官方标价为限时免费，') + '实际费用以 Agnes 账单为准。')
+    terms.textContent = '我同意将描述发送给 Agnes AI 生成一段视频' + (rate === 0 ? '。' : '，并承担本次费用。') +
+      (['1080P', '2K'].includes(size.value) ? ''
+        : '我知道画面为 ' + size.value + '，低于成片的 1080p，导出时只会放大，不会增加细节。')
+  }
+  prompt.oninput = seconds.onchange = ratio.onchange = size.onchange = reset
+  reset()
+  const submit = button('提交生成', async () => {
+    const text = prompt.value.trim()
+    if (videoPending) throw Error('上一项仍在提交，请等待结果。')
+    if (!text || severe(text)) throw Error('请填写安全的画面描述。')
+    if (!grant.box.checked) throw Error('请先确认本次生成。')
+    const fields = [prompt, seconds, ratio, size, grant.box]
+    grant.box.checked = false
+    for (const field of fields) field.disabled = true
+    body.querySelector('.error')?.remove()
+    videoNotice = ''
+    refresh()
+    videoPending = true
+    let task
+    try {
+      task = await submitVideo({ model, prompt: text, seconds: seconds.value,
+        aspect_ratio: ratio.value, size: size.value }, control.signal, (t) => { status.textContent = t })
+    } catch (err) {
+      if (key === token) throw err
+      if (err === control.signal.reason) { // left while waiting for the next try
+        videoNotice = '上一次提交：已停止自动重试，任务没有创建。'
+        return
+      }
+      videoNotice = '上一次提交：' + err.message
+    } finally {
+      videoPending = false
+      for (const field of fields) field.disabled = false
+      status.textContent = ''
+    }
+    if (task?.unsaved) videoNotice = '视频任务已提交，但本机无法保存记录。请记下编号 ' + task.id + '。'
+    if (task && (key === token || task.unsaved && !sheet.open)) videoTask(task)
+    else if (refreshVideos) {
+      body.querySelector('.error')?.remove()
+      refreshVideos()
+    } else toast(videoNotice || 'AI 视频任务已提交，可从“AI 生成视频”继续查看。')
+  }, 'primary')
+  const waiting = el('div')
+  const refresh = () => waiting.replaceChildren(
+    ...(videoPending ? [el('p', 'riskNote', '上一项仍在提交，请等待结果。')] : []),
+    ...(videoNotice ? [el('p', 'riskNote', videoNotice)] : []), ...taskRows())
+  refresh()
+  const key = show('AI 生成视频', waiting,
+    el('label', '', '画面描述', prompt),
+    el('div', 'split', el('label', '', '时长', seconds), el('label', '', '画幅', ratio), el('label', '', '画质', size)),
+    price,
+    el('p', 'tip', '只发送上面的描述，不会发送角色的照片、视频或录音。生成的人物不是角色本人，也不会按文案说话，不能代替真人口播。免费服务的内容可能用于改进其产品和模型，请勿填写私密信息。'),
+    grant.node, status, submit)
+  refreshVideos = refresh
+  cleanup = () => {
+    control.abort()
+    refreshVideos = null
+  }
+  prompt.focus()
+}
+function taskRows() {
+  return videoTasks().map((task) => button(el('span', '', task.note,
+    el('small', '', task.model + ' · ' + task.seconds + ' 秒 · 查看进度并取回')), () => videoTask(task), 'quick'))
+}
+const minutes = (seconds) => seconds < 60 ? '不到 1 分钟' : '约 ' + Math.round(seconds / 60) + ' 分钟'
+// This Mac makes the clip itself. That costs time and no money, and only Claude
+// ever receives the description, if it is asked to write it out in detail.
+function localVideoSheet(from) {
+  const { model, size, seconds: times } = studio.localVideo, claude = studio.claude, control = new AbortController()
+  const prompt = Object.assign(el('textarea'), { maxLength: 2000, rows: 4, value: videoPrompt,
+    placeholder: '例如，清晨的海边灯塔，海浪拍打礁石，镜头平稳向前推进，自然光' })
+  const seconds = el('select'), ratio = el('select'), facts = el('p', 'meta'), status = el('p', 'tip')
+  for (let n = 4; n <= 12; n++) seconds.add(new Option(n + ' 秒', String(n)))
+  seconds.value = from?.seconds || '10'
+  ratio.append(new Option('竖屏 9∶16', '9:16'), new Option('横屏 16∶9', '16:9'))
+  ratio.value = from?.aspect_ratio || (draft().orientation === 'landscape' ? '16:9' : '9:16')
+  status.setAttribute('role', 'status')
+  const grant = claude && consent('我同意把描述发送给 Claude（Anthropic）改写，占用本机登录的 Claude 账户用量。')
+  const reset = () => {
+    videoPrompt = prompt.value
+    if (grant) grant.box.checked = false
+    facts.textContent = 'LTX-2.5 · ' + size + ' · 免费。生成 ' + seconds.value + ' 秒的视频' + minutes(times[seconds.value]) + '，期间电脑会比较忙。'
+  }
+  prompt.oninput = seconds.onchange = ratio.onchange = reset
+  reset()
+  const wanted = () => {
+    const text = prompt.value.trim()
+    if (!text || severe(text)) throw Error('请填写安全的画面描述。')
+    return { model, prompt: text, seconds: seconds.value, aspect_ratio: ratio.value, size }
+  }
+  const write = button('让 Claude 写成详细描述', async () => {
+    const data = wanted()
+    if (!grant.box.checked) throw Error('请先确认把描述发送给 Claude。')
+    const fields = [prompt, seconds, ratio, grant.box, plain]
+    grant.box.checked = false
+    for (const field of fields) field.disabled = true
+    status.textContent = 'Claude 正在改写，通常需要十几秒…'
+    try {
+      const shot = await writeShot(data, claude, control.signal)
+      if (key !== token) return
+      videoShot = { data, shot, text: shot.prompt }
+      shotSheet()
+    } catch (err) {
+      if (key === token) throw err
+    } finally {
+      for (const field of fields) field.disabled = false
+      status.textContent = ''
+    }
+  }, 'primary')
+  const plain = button(claude ? '按原文生成' : '开始生成', async () => {
+    const data = wanted()
+    await startClip(data, data.prompt, () => key === token)
+  }, claude ? '' : 'primary')
+  const key = show('AI 生成视频', ...taskRows(),
+    ...(videoShot ? [button(el('span', '', '上次的详细描述', el('small', '', shortNote(videoShot.data.prompt) + ' · ' + shotFacts(videoShot.data))),
+      shotSheet, 'quick')] : []),
+    el('label', '', '画面描述', prompt),
+    el('div', 'split', el('label', '', '时长', seconds), el('label', '', '画幅', ratio)),
+    facts,
+    el('p', 'tip', (claude
+      ? '画面由这台 Mac 生成，视频不会上传。LTX-2.5 更能照着详细的英文描述来画，可以先请 Claude 改写，核对后再生成。只有改写时才会发送描述。'
+      : '画面由这台 Mac 生成，描述和视频都不会上传。LTX-2.5 更能照着详细的英文描述来画。') + '生成的人物不是角色本人，也不会按文案说话，不能代替真人口播。'),
+    ...(claude ? [grant.node, status, write] : []), plain)
+  cleanup = () => control.abort()
+  prompt.focus()
+}
+async function writeShot(data, claude, signal) {
+  let reply
+  try {
+    const res = await fetch('/artip/api/ltx/prompt', {
+      method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
+      headers: { 'Content-Type': 'application/json', 'X-ArtIP-Consent': 'claude-shot-v1', 'X-ArtIP-Claude-Model': claude },
+      body: JSON.stringify({ text: data.prompt, seconds: data.seconds, aspect_ratio: data.aspect_ratio }),
+    })
+    reply = await res.json()
+  } catch {
+    throw Error('本机工作室没有回应，描述仍在这里，可以重试。')
+  }
+  if (reply?.error || reply?.decision === 'block') throw Error(reply.error || reply.reason)
+  if (![reply?.prompt, reply?.chinese].every((x) => x && typeof x === 'string') || severe(reply.prompt) || severe(reply.chinese))
+    throw Error('Claude 没有写出可用的描述，请再试一次。')
+  return reply
+}
+const shortNote = (text) => text.length > 40 ? text.slice(0, 39) + '…' : text
+const shotFacts = (data) => data.seconds + ' 秒 · ' + (data.aspect_ratio === '9:16' ? '竖屏' : '横屏')
+// The person sees what will be drawn before the computer is busy for minutes.
+function shotSheet() {
+  const last = videoShot, { data, shot } = last
+  const prompt = Object.assign(el('textarea'), { maxLength: 2000, rows: 9, value: last.text, spellcheck: false })
+  const changed = el('p', 'riskNote', '英文已经修改，中文对照不再完全对应。')
+  changed.hidden = last.text === shot.prompt
+  prompt.oninput = () => {
+    last.text = prompt.value
+    changed.hidden = last.text === shot.prompt
+  }
+  const key = show('核对画面描述',
+    ...(shot.chinese ? [el('div', 'policy', el('b', '', '中文对照'), el('p', 'meta', shot.chinese)), changed] : []),
+    el('label', '', (shot.chinese ? '英文描述' : '画面描述') + '，可以修改', prompt),
+    el('p', 'meta', shotFacts(data) + ' · ' + data.size + ' · ' + minutes(studio.localVideo.seconds[data.seconds])),
+    button('开始生成', async () => {
+      const text = (last.text = prompt.value).trim()
+      if (!text || severe(text)) throw Error('请填写安全的画面描述。')
+      await startClip({ ...data, prompt: text }, data.prompt, () => key === token, shot.chinese)
+    }, 'primary'),
+    button('返回修改', () => localVideoSheet(data)))
+}
+async function startClip(data, idea, here, chinese) {
+  let reply
+  try { reply = await videoRequest('videos', data) } catch (err) {
+    throw err.lost ? Error('与本机工作室的连接中断，请检查它是否仍在运行。') : err
+  }
+  // The words stay with the row, also when the page is loaded again.
+  const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: shortNote(idea), created: Date.now(),
+    idea, prompt: data.prompt, chinese, aspect_ratio: data.aspect_ratio }
+  try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
+  if (here() || task.unsaved) videoTask(task)
+}
+// Another try with the words of a clip that failed or did not please.
+function againButton(task) {
+  return button('修改描述，再生成一段', () => {
+    videoPrompt = task.idea
+    videoShot = { data: { model: task.model, prompt: task.idea, seconds: task.seconds, aspect_ratio: task.aspect_ratio, size: studio.localVideo.size },
+      shot: { prompt: task.prompt, chinese: task.chinese }, text: task.prompt }
+    shotSheet()
+  })
+}
+function videoTask(task) {
+  const control = new AbortController(), { signal } = control, here = madeHere(task.model)
+  const data = { video_id: task.id, model: task.model }
+  const status = el('p', 'tip', '正在查询任务…'), progress = el('progress')
+  status.setAttribute('role', 'status')
+  const later = el('p', 'meta', task.unsaved ? '本机无法保存任务记录，请保持窗口打开。编号 ' + task.id
+      : here ? '可以关闭窗口，生成会继续。请让工作室保持运行，不要合上电脑。完成后 7 天内从“AI 生成视频”取回并保存。'
+    : '可以关闭窗口，稍后从“AI 生成视频”继续查看。')
+  const key = show('AI 视频任务', status, progress,
+    el('p', 'meta', [task.note, task.model, task.seconds + ' 秒'].join(' · ')), later,
+    button('返回', videoSheet),
+    here ? dropButton(task, '停止或删除', '还在生成的会立即停止，已经生成但没有保存的视频会删除，不能恢复。') : button('移除任务记录', () => ask('移除任务记录',
+      '只移除本机记录。Agnes 上的任务不会取消，之后也不能再从这里取回视频。', () => {
+        keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
+        close()
+      }), 'danger'))
+  cleanup = () => control.abort()
+  const run = async () => {
+    for (;;) {
+      let wait = here ? 3000 : 10000 // free accounts of Agnes have 20 requests a minute in all
+      try {
+        const state = await videoRequest('video-status', data, signal)
+        if (state.status === 'completed') break
+        if (state.status === 'failed')
+          throw Object.assign(Error((state.gone ? '' : '生成失败。') + (state.error || 'Agnes 没有说明原因。')), { final: true })
+        if (state.status === 'in_progress') progress.value = state.progress / 100
+        const waited = Math.floor((Date.now() - task.created) / 60000)
+        status.textContent = (state.status === 'in_progress' ? '生成中 ' + state.progress + '%'
+          : { model: '等待这台 Mac 上的另一个模型任务结束', memory: '等待空闲内存，可以关闭一些占用内存的程序' }[state.waits] || '排队中') +
+          (state.left ? '，还要' + minutes(state.left) : waited ? ' · 已等待 ' + waited + ' 分钟' : '')
+      } catch (err) {
+        if (!err.retry && !err.lost) throw err
+        status.textContent = err.message + '稍后自动重新查询。'
+        wait = 15000
+      }
+      await pause(wait, signal)
+    }
+    progress.removeAttribute('value')
+    status.textContent = '已生成，正在取回并核对文件…'
+    const raw = await videoRequest('video-file', data, signal, 'blob')
+    const { markGenerated } = await import('/artip/render.js')
+    const clip = await markGenerated(raw, signal, here ? drawnFacts : undefined)
+    let smooth, problem
+    // The export needs 30 fps. The missing pictures are drawn on this computer.
+    if (clip.fps < 29.95) {
+      status.textContent = '原始画面为 ' + +clip.fps.toFixed(2) + ' fps，正在本机补帧到 30 fps…'
+      try {
+        const result = await markGenerated(await videoRequest('motion', clip.blob, signal, 'blob'), signal,
+          clip.native + '，已在本机补帧到 30 fps')
+        if (result.fps < 29.95 || result.width !== clip.width || result.height !== clip.height ||
+            result.sound !== clip.sound || result.seconds < clip.seconds - .05)
+          throw Error('补帧结果与原始画面不一致，没有采用。')
+        smooth = result
+      } catch (err) { problem = err.message }
+    }
+    if (key === token) videoReview(task, clip, smooth, problem)
+  }
+  return run().catch((err) => {
+    if (key !== token) return
+    progress.remove()
+    later.hidden = !!err.final // nothing goes on
+    status.textContent = err.final ? '这个任务已经结束。可以' + (here ? '删除它' : '移除记录') + '，修改描述后重新提交。'
+      : '没有取得视频，' + (task.unsaved ? '请保持窗口打开或记下编号。' : '任务记录仍保留。')
+    error(err)
+    if (!err.final) body.append(button('重新查询', () => videoTask(task)))
+    else if (task.prompt && studio.localVideo) body.append(againButton(task))
+  })
+}
+// Clips that this Mac made are gone when they are dropped, so the person is asked.
+function dropButton(task, label, text) {
+  return button(label, () => ask(label, text, async () => {
+    await dropClip(task)
+    keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
+    close()
+  }), 'danger')
+}
+function videoReview(task, original, smooth, problem) {
+  const clip = smooth || original, name = 'AI视频-' + task.model + '-' + task.created
+  const source = URL.createObjectURL(original.blob)
+  clipSheet('核对 AI 视频', new File([clip.blob], name + '.mp4', { type: 'video/mp4' }), clip, [
+    ...(problem ? [el('p', 'riskNote', problem + '画面仍为 ' + +original.fps.toFixed(2) + ' fps，剪辑导出不接受，可以下载原始文件使用。')] : []),
+    el('p', 'tip', (smooth
+      ? '请完整播放后再保存，留意快速移动的部分。补出的画面由这台电脑根据前后画面推算，整段画面重新编码过' +
+        (clip.sound ? '，声音没有改动。' : '。')
+      : '请完整播放后再保存。画面和声音没有重新编码。') +
+      '文件已写入 AI 生成标识。画面上没有可见标识' + (problem ? '。' : '，发布请使用创作页导出的成片。')),
+  ], () => {
+    // A clip that is still too slow can be fetched and converted again.
+    try {
+      if (!problem) {
+        keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
+        if (madeHere(task.model)) dropClip(task).catch(() => {}) // the library has it now
+      }
+    } catch { /* The saved clip matters more than its old task row. */ }
+  })
+  const end = cleanup
+  cleanup = () => {
+    end()
+    URL.revokeObjectURL(source)
+  }
+  if (problem) body.append(button('重新取回并补帧', () => videoTask(task)))
+  body.append(button('下载原始文件', () => download(source, name + '-原始.mp4').click()))
+  if (task.prompt && studio.localVideo) body.append(againButton(task))
+  if (madeHere(task.model)) body.append(dropButton(task, '删除这段视频', '这段视频还没有保存，删除后不能恢复。'))
+}
+// The last look at a generated clip before it becomes material of the role.
+function clipSheet(title, file, clip, notes, saved = () => {}) {
+  const owner = { ...current() }, control = new AbortController()
+  const url = URL.createObjectURL(file), player = media('video', url)
+  player.className = 'extract'
+  const key = show(title, player, el('p', 'meta', '模型原始输出 · ' + clip.native), ...notes,
+    button('保存到「' + owner.name + '」', async () => {
+      await save({ id: uid(), role: owner.id, kind: 'video', name: file.name, created: Date.now(), blob: file,
+        design: true, ...clipFacts(clip) },
+        undefined, { owner, inputs: [], signal: control.signal, valid: () => key === token && active === owner.id })
+      saved()
+      if (key !== token) return
+      close()
+      draw()
+      toast(clip.fps < 29.95 ? '已保存到素材库，但帧率不足，不能用于导出' : '已保存到素材库，可在创作页选为画面')
+    }, 'primary'))
+  cleanup = () => {
+    control.abort()
+    URL.revokeObjectURL(url)
+  }
+}
+// A clip that the app marked as generated is not imported as own footage, even
+// if it comes back as a file under another name.
+async function importMovie(file) {
+  const from = token, note = el('p', 'tip', '正在核对文件…')
+  body.querySelector('.error')?.remove()
+  body.append(note) // the first import also loads the code that reads it
+  // A second file could only be dropped, and a new recording has no other copy.
+  const pickers = [...body.querySelectorAll('input[type=file]')]
+  for (const f of pickers) f.disabled = true
+  let clip
+  try { clip = await generatedMedia({ kind: 'video', blob: file }) }
+  catch (err) {
+    if (from !== token) return
+    error(err)
+    // The button keeps the file: a video that was just taken has no other copy.
+    body.querySelector('.error').append(button('重试', () => importMovie(file)))
+    return
+  } finally {
+    note.remove()
+    for (const f of pickers) f.disabled = false
+  }
+  if (from !== token) return
+  if (!clip) return movieForm(file)
+  // A file without an extension has no type, and a backup needs one. The mark
+  // is only ever written into MP4 files.
+  if (!file.type.startsWith('video/')) file = new File([file], file.name, { type: 'video/mp4' })
+  withRole(() => clipSheet('导入 AI 视频', file, clip, [el('p', 'tip',
+    '这是 AI 生成的画面，不是真实拍摄。保存后不使用它自带的声音' + (clip.fps < 29.95
+      ? '。画面为 ' + +clip.fps.toFixed(2) + ' fps，剪辑导出不接受。' : '，用它导出的成片会带可见标识。'))]))
 }
 
 function connection() {
@@ -4401,7 +5139,7 @@ function connection() {
     el(
       'div',
       'policy',
-      el('b', '', cloudAvailable ? 'DeepSeek 文案助手' : '本机文案'),
+      el('b', '', cloudAvailable ? 'DeepSeek 文案助手' : imageStudioAvailable ? '外部 AI 服务' : '本机文案'),
       el(
         'p',
         'meta',
@@ -4496,7 +5234,7 @@ function startSpeech() {
   if (!androidApp && !imageStudioAvailable) return connection()
   const d = draft(), original = d.script
   if (!current()) throw Error('请先在 IP 页建立角色，再为它配音。')
-  if (d.cuts) throw Error('请先退出分段剪辑，避免新配音与原片时间轴冲突。')
+  if (d.cuts) throw Error('请先退出分段剪辑，避免新配音与画面时间轴冲突。')
   const spoken = speechInput(original), text = original.trim(), folded = foldSpeech(text)
   if ([text, folded, spoken].some((s) => severe(s))) throw Error('文案包含高风险内容，请先修改。')
   const hits = review(text)
@@ -5046,7 +5784,7 @@ on($('matchSource'), matchSource)
 function transcriptSheet() {
   if (!androidApp && !imageStudioAvailable) return connection()
   const d = draft(),
-    sources = [...assets('video'), ...assets('voice')]
+    sources = [...assets('video').filter((x) => !x.design), ...assets('voice')]
   if (!sources.length) return pickMovie()
   const field = el('select')
   for (const x of sources)
@@ -5121,7 +5859,7 @@ function transcriptSheet() {
                 if (!val || val.length > 2000)
                   throw Error('请保留 1 至 2000 字')
                 if (d.cuts && val !== d.script)
-                  throw Error('请先退出分段剪辑，避免新文案沿用原片时间码。')
+                  throw Error('请先退出分段剪辑，避免新文案沿用原来的时间码。')
                 writeText(val)
                 close()
                 creation()
@@ -5279,6 +6017,7 @@ try {
   await dbOpen()
   await load()
   go('ip')
+  markOldPictures().catch(() => {})
 } catch {
   blocked = true
   $('offline').hidden = false
