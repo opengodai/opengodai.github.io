@@ -1362,7 +1362,8 @@ function creation() {
   $('editMode').textContent = !d.visual
     ? '请在角色页选择已授权的画面。'
     : isMovie && !isOriginal
-      ? get(d.visual).talk ? 'AI 口播视频，成片会带生成标识。声音和嘴形已经对好，修改文案只会改变字幕，导演提示不生效。'
+      ? get(d.visual).talk ? 'AI 口播视频，成片会带生成标识。' + (d.speaker === 'original' ? '声音和嘴形已经对好，修改文案只会改变字幕，导演提示不生效。'
+          : d.speaker === 'mute' ? '现在选的是无声，成片里听不到台词。' : '现在选的是另一条音轨，和嘴形对不上。')
         : 'AI 生成的画面，成片会带生成标识。不使用视频自带的声音，人物不会按文案说话，导演提示也不生效。'
     : isMovie
       ? d.speaker === 'original' ? '保留同期声和原片动作，修改文案只会改变字幕。'
@@ -1401,6 +1402,7 @@ function creation() {
           delete d.cuts
           d.seconds = startLength(v)
           startShape(d, v)
+          if (v.talk) d.speaker = 'original'
         }
         d.visual = v.id
         creation()
@@ -1770,7 +1772,7 @@ async function generate() {
       $('sheetTitle').textContent = '成片试映'
       status.textContent = '尚未保存。请回放核对画面、声音和字幕。'
       hint.textContent = visual.kind === 'image' ? '静态图文，人物没有口型动作。'
-        : audio === visual ? '保留原片同期声。' : audio ? '替换声音不会改变画面中的口型。' : '本次导出无声。'
+        : audio === visual ? (visual.talk ? '使用口播视频自己的声音。' : '保留原片同期声。') : audio ? '替换声音不会改变画面中的口型。' : '本次导出无声。'
       progress.remove()
       const keep = await new Promise((resolve) => {
         const savePreview = button('保存这版', () => resolve(true), 'primary')
@@ -1970,6 +1972,7 @@ function settings() {
             await deleteSnapshot(confirmed)
             // Clips that this Mac made lie outside of the browser until they are saved.
             await Promise.all(made.map((task) => dropClip(task).catch(() => {})))
+            if (talkWork) await talkRequest('remove', { talk_id: talkWork.id }).catch(() => {})
             if (films === localStorage.getItem('artip-film'))
               localStorage.removeItem('artip-film')
             if (clips === localStorage.getItem('artip-agnes-videos'))
@@ -3854,7 +3857,7 @@ const remoteStudio = (() => {
   } catch { return '' }
 })()
 const remoteCopy = remoteStudio
-  ? '你正在通过互联网使用自己 Mac 上的工作室。页面里写“本机工作室”或“这台 Mac”的处理都在那台 Mac 上完成，填写的内容、选用的录音和取回的结果经 Cloudflare 的加密通道传送。'
+  ? '你正在通过互联网使用自己 Mac 上的工作室。页面里写“本机工作室”或“这台 Mac”的处理都在那台 Mac 上完成，填写的内容、选用的视频和录音、取回的结果经 Cloudflare 的加密通道传送。'
   : ''
 if (remoteStudio) {
   const [note, key] = remoteStudio.split('.'), plain = fetch.bind(globalThis)
@@ -3916,7 +3919,7 @@ function setStage(n, scroll = true) {
       el('b', '', '导出设置'),
       button('改文案', () => setStage(0)),
     ),
-    el('p', 'summary', d.script || (d.font === 'off' && d.speaker === 'original' ? '原片同期声 · 无字幕'
+    el('p', 'summary', d.script || (d.font === 'off' && d.speaker === 'original' ? (v?.talk ? 'AI 口播 · 无字幕' : '原片同期声 · 无字幕')
       : d.font === 'off' && d.speaker === 'mute' && v?.kind === 'video' && v.design ? 'AI 生成画面 · 无声无字幕'
         : '还没有文案，请返回第一步输入。')),
     el(
@@ -3927,7 +3930,7 @@ function setStage(n, scroll = true) {
         (v?.name || '未选画面') +
         ' · ' +
         (issue ? '配音待更新' : audio?.name ||
-          (d.speaker === 'original' ? '原声' : '无声 · 仅字幕')),
+          (d.speaker === 'original' ? (v?.talk ? '口播视频的声音' : '原声') : '无声 · 仅字幕')),
     ),
   )
   if (n === 3 && directionText(d).trim()) {
@@ -3975,6 +3978,7 @@ const legalRows = [
           (studio?.provider === 'agnes' ? 'Agnes AI 免费服务的内容可能用于改进其产品和模型。' : '') +
           (studio?.claude ? 'Claude 按所登录账户的隐私设置保留和使用文字，可在 claude.ai 的设置中更改。' : '') +
           (studio?.localVideo ? 'AI 视频由这台 Mac 上的 LTX-2.5 生成，生成程序不能联网，没有保存的视频在本机保留 7 天，过期的在下次打开 ArtIP 时清理。' : '') +
+          (studio?.talk ? 'AI 口播用到的视频、声音和抠出的人物在工作室保留一天，之后自动清除。' : '') +
           '删除本机内容不会删除第三方副本。未确认处理地域、接收方和合法授权时请勿发送个人信息。'
       : 'OpenGodAI 网关不建立用户作品库，不持久化请求正文、密钥或媒体。为限制滥用，内存中按网络地址摘要记录当日次数。连接涉及 IP 地址、时间和设备网络信息。第三方可能在境外处理并依其政策保留日志、文本和结果。删除本机内容不会删除第三方副本。未确认处理地域、接收方和合法授权时请勿发送个人信息。',
   ],
@@ -4322,7 +4326,8 @@ function labelStudio() {
     : '解析剪辑会把导演提示和拍摄要求发给 ' + studioName() + '。生成图片') + (agnes && !local ? '或视频' : '') +
     '会' + (claude ? '把描述发给 ' + studioName() : '发送描述') + '，静态造型设计还会发送裁剪的头部参考和生成图。' + terms +
     (local ? 'AI 视频由这台 Mac 生成，' + (claude ? '只有请 Claude 改写时才发送描述。' : '描述不会发送。') : '') +
-    (claude ? '音视频留在本机。' : '其余文案和音视频留在本机。')
+    (studio?.talk ? 'AI 口播会把所选视频交给工作室，一天后清除，不发给外部服务。' : '') +
+    (claude ? (studio?.talk ? '其余音视频留在本机。' : '音视频留在本机。') : '其余文案和音视频留在本机。')
   showAssistant()
 }
 
@@ -5011,6 +5016,11 @@ function againButton(task) {
   })
 }
 function videoTask(task) {
+  // The face and the voice of one role do not belong into the library of another.
+  if (task.role && task.role !== active && get(task.role)) {
+    active = task.role
+    draw()
+  }
   const control = new AbortController(), { signal } = control, here = madeHere(task.model)
   const data = { video_id: task.id, model: task.model }
   const status = el('p', 'tip', '正在查询任务…'), progress = el('progress')
@@ -5124,7 +5134,7 @@ async function talkRequest(step, data, signal, type = 'json') {
   throw Error(reply?.error || '本机工作室返回了无效结果。')
 }
 function talkSheet() {
-  const films = assets('video').filter((x) => !x.design), control = new AbortController(), signal = control.signal
+  const films = assets('video').filter((x) => !x.design), control = new AbortController(), signal = control.signal, owner = active
   if (!films.length) {
     show('AI 口播', el('p', 'tip', '先导入一段视频：一个人正对镜头说话，看得到上半身，光线充足，10 秒以上。形象和声音都从这段视频里提取。'),
       button('导入视频', () => $('movieIP').click(), 'primary'))
@@ -5169,7 +5179,7 @@ function talkSheet() {
     clear()
     try {
       if (talkWork?.source !== film.id) {
-        status.textContent = '正在从视频里提取形象，约 20 秒…'
+        status.textContent = globalThis.artipRemote === true ? '正在把视频传到工作室并提取形象，网络慢时要几分钟…' : '正在从视频里提取形象，约 20 秒…'
         const { talk_id: id } = await talkRequest('video', film.blob, signal)
         talkWork = { source: film.id, id }
       }
@@ -5177,7 +5187,7 @@ function talkSheet() {
       if (again || talkWork.line !== text) {
         status.textContent = '正在用视频里的声音读新台词，约 40 秒…'
         delete talkWork.line
-        talkWork.heard = (await talkRequest('voice', { talk_id, text }, signal)).heard
+        talkWork.heard = (await talkRequest('voice', { talk_id, text, ...(again ? { again } : {}) }, signal)).heard
         talkWork.line = text
       }
       status.textContent = '正在换场景…'
@@ -5199,16 +5209,25 @@ function talkSheet() {
     }
   }
   const start = async () => {
-    const reply = await talkRequest('film', { talk_id: talkWork.id }), text = talkWork.line
-    const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text }
-    try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
-    if (key === token || task.unsaved) videoTask(task)
+    if (!grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
+    // The clip belongs to what was just seen and heard, and to this role.
+    const { id: talk_id, line: text } = talkWork, fields = [source, room, prop, size, line, grant.box, make, ...result.querySelectorAll('button')]
+    for (const field of fields) field.disabled = true
+    try {
+      const reply = await talkRequest('film', { talk_id })
+      const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text, role: owner }
+      try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
+      if (key === token || task.unsaved) videoTask(task)
+    } finally {
+      for (const field of fields) field.disabled = false
+    }
   }
   const make = button('提取形象和声音', prepare(false), 'primary')
   const key = show('AI 口播', el('p', 'tip', '从一段视频里提取形象和声音，换一个场景，说你写的新台词。视频只交给你自己的工作室处理，一天后自动清除。'),
     el('label', '', '视频', source), el('label', '', '台词', line), count,
     el('label', '', '场景', room), el('div', 'split', el('label', '', '桌上', prop), el('label', '', '取景', size)),
-    grant.node, status, make, result)
+    grant.node, status, make, result,
+    el('p', 'meta', 'LTX-2.5 · Built with Fish Audio'))
   changed()
   cleanup = () => {
     control.abort()
@@ -5220,10 +5239,9 @@ function talkSheet() {
 // somebody is working on another text.
 function useTalk(film, line) {
   const d = draft()
-  if (!film || (d.script.trim() && d.script.trim() !== line)) return false
-  delete d.cuts
+  if (!film || d.cuts || (d.script.trim() && d.script.trim() !== line)) return false
   startShape(d, film)
-  Object.assign(d, { visual: film.id, reference: film.id, speaker: 'original', seconds: startLength(film) })
+  Object.assign(d, { visual: film.id, reference: film.id, speaker: 'original', seconds: startLength(film), ...(d.font === 'off' ? { font: 'white' } : {}) })
   writeText(line)
   go('create')
   toast('已保存，并放进创作页。核对字幕后就可以导出成片')
@@ -5378,6 +5396,9 @@ async function licenses() {
       'meta',
       'Mediabunny · sherpa-onnx · Zipformer · MeloTTS · OpenVoice V2 · ONNX Runtime',
     ),
+    // The models of the owner's studio are not part of this app and have terms of their own.
+    ...(studio?.talk ? [el('p', 'meta', '工作室另外使用：LTX-2.5（LTX-2.x Community License），画视频和空房间。Fish Audio Drama 3，朗读新台词。NVIDIA RE-USE（OpenMDW 1.1），录音降噪。' +
+      'Built with Fish Audio. These Fish Audio Materials are licensed under the Fish Audio Community License, Version 1.0. Copyright © 39 AI, INC. All Rights Reserved.')] : []),
     info,
   )
 }

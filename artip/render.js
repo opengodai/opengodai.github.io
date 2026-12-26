@@ -1227,7 +1227,8 @@ export async function render({
     if (visual.kind === 'video') {
       movie = open(visual.blob)
       if (await markedMovie(movie)) {
-        if (audio === visual) throw Error(markedTrack)
+        // A speaking clip was made to its voice. No other generated clip has sound of its own.
+        if (audio === visual && !visual.talk) throw Error(markedTrack)
         generated = true
       }
       signal.throwIfAborted()
@@ -1362,7 +1363,7 @@ export async function render({
           ctx.fillStyle = 'white'
           ctx.fillText(
             visual.design
-              ? audio?.synthetic ? 'AI 生成合成 · ArtIP' : 'AI 生成画面 · ArtIP'
+              ? audio?.synthetic || (audio === visual && visual.talk) ? 'AI 生成合成 · ArtIP' : 'AI 生成画面 · ArtIP'
               : audio?.synthetic ? 'AI 合成配音 · ArtIP' : 'AI 辅助创作 · ArtIP',
             43,
             82,
