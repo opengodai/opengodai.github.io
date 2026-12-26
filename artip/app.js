@@ -3834,8 +3834,7 @@ document.addEventListener('click', async (e) => {
 })
 
 const androidApp = location.origin === 'https://appassets.androidplatform.net'
-const cloudAvailable = !androidApp && location.protocol === 'https:' &&
-  !/(^|\.)trycloudflare\.com\.?$/i.test(location.hostname)
+const cloudAvailable = false
 // The owner's link to the public page carries a ticket for the studio on the owner's
 // Mac. It is kept in this browser and leaves the address bar at once.
 const remoteStudio = (() => {
