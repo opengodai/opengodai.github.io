@@ -4737,12 +4737,15 @@ function pause(ms, signal) {
   })
 }
 const madeHere = (model) => model === 'ltx-2.5'
-// LTX-2.5 draws in blocks of 64 pixels. The studio cuts the surplus off.
+// LTX-2.5 draws 24 pictures a second in blocks of 64 pixels. The studio cuts the
+// surplus off.
 const drawnSize = { '720 × 1280': '768 × 1280', '1280 × 720': '1280 × 768' }
 function drawnFacts(measured) {
   const [size, ...rest] = measured.split(' · ')
   return drawnSize[size] ? [drawnSize[size], ...rest].join(' · ') + '，裁成 ' + size : measured
 }
+const smoothFacts = (measured) => drawnFacts(measured.replace(/[\d.]+ fps/, '24 fps')) + '，已在本机补帧到 30 fps'
+const labelled = async (...clip) => (await import('/artip/render.js')).markGenerated(...clip)
 const dropClip = (task) => videoRequest('video-remove', { video_id: task.id, model: task.model })
 // A clip goes to the converter on this computer. Settings go to the model on this
 // computer or to the routes that call Agnes.
@@ -5058,7 +5061,7 @@ function videoTask(task) {
       await pause(wait, signal)
     }
     progress.removeAttribute('value')
-    status.textContent = '已生成，正在取回并核对文件…'
+    status.textContent = here ? '已生成，正在补帧到 30 fps 并取回…' : '已生成，正在取回并核对文件…'
     // On the way through the internet a transfer can be cut although the studio is
     // fine. The clip stays there, so fetching or converting it once more changes nothing.
     const steady = async (path, body) => {
@@ -5074,15 +5077,25 @@ function videoTask(task) {
         }
       }
     }
-    const raw = await steady('video-file', data)
-    const { markGenerated } = await import('/artip/render.js')
-    const clip = await markGenerated(raw, signal, here ? drawnFacts : undefined)
-    let smooth, problem
-    // The export needs 30 fps. The missing pictures are drawn on this computer.
-    if (clip.fps < 29.95) {
+    let clip, smooth, problem
+    // The export needs 30 fps. The missing pictures are drawn on this computer. For
+    // its own clips the studio does that before it sends them: one transfer is enough.
+    if (here) try {
+      const result = await labelled(await steady('video-file', { ...data, smooth: true }), signal, smoothFacts)
+      if (result.fps < 29.95 || !result.sound || result.seconds < task.seconds - .05)
+        throw Error('补帧结果与原始画面不一致，没有采用。')
+      smooth = result
+    } catch (err) {
+      signal.throwIfAborted()
+      if (err.lost) throw err
+      problem = err.message
+      status.textContent = '补帧没有完成，正在取回原始画面…'
+    }
+    if (!smooth) clip = await labelled(await steady('video-file', data), signal, here ? drawnFacts : undefined)
+    if (!here && clip.fps < 29.95) {
       status.textContent = '原始画面为 ' + +clip.fps.toFixed(2) + ' fps，正在本机补帧到 30 fps…'
       try {
-        const result = await markGenerated(await steady('motion', clip.blob), signal,
+        const result = await labelled(await steady('motion', clip.blob), signal,
           clip.native + '，已在本机补帧到 30 fps')
         if (result.fps < 29.95 || result.width !== clip.width || result.height !== clip.height ||
             result.sound !== clip.sound || result.seconds < clip.seconds - .05)
@@ -5249,7 +5262,9 @@ function useTalk(film, line) {
 }
 function videoReview(task, original, smooth, problem) {
   const clip = smooth || original, name = (task.talk ? 'AI口播-' : 'AI视频-') + task.model + '-' + task.created
-  const source = URL.createObjectURL(original.blob)
+  // What the model drew stays in the studio until somebody wants that file as well.
+  const control = new AbortController(), { signal } = control
+  let source = original && URL.createObjectURL(original.blob)
   clipSheet(task.talk ? '核对 AI 口播' : '核对 AI 视频', new File([clip.blob], name + '.mp4', { type: 'video/mp4' }), clip, [
     ...(problem ? [el('p', 'riskNote', problem + '画面仍为 ' + +original.fps.toFixed(2) + ' fps，剪辑导出不接受，可以下载原始文件使用。')] : []),
     ...(task.talk ? [el('p', 'tip', '画面和声音都由 AI 生成，不是真实拍摄。请打开声音完整看一遍，确认长相、声音和嘴形都合适，再保存。台词：' + task.talk)] : []),
@@ -5270,10 +5285,20 @@ function videoReview(task, original, smooth, problem) {
   const end = cleanup
   cleanup = () => {
     end()
-    URL.revokeObjectURL(source)
+    control.abort()
+    if (source) URL.revokeObjectURL(source)
   }
   if (problem) body.append(button('重新取回并补帧', () => videoTask(task)))
-  body.append(button('下载原始文件', () => download(source, name + '-原始.mp4').click()))
+  body.append(button('下载原始文件', async () => {
+    if (!source) try {
+      const file = await videoRequest('video-file', { video_id: task.id, model: task.model }, signal, 'blob')
+      source = URL.createObjectURL((await labelled(file, signal, drawnFacts)).blob)
+    } catch (err) {
+      if (signal.aborted) return // the sheet was closed
+      throw err
+    }
+    download(source, name + '-原始.mp4').click()
+  }))
   if (task.prompt && studio.localVideo) body.append(againButton(task))
   if (madeHere(task.model)) body.append(dropButton(task, '删除这段视频', '这段视频还没有保存，删除后不能恢复。'))
 }
