@@ -934,7 +934,19 @@ async function cutAudio(movie, origin, timeline, count, signal) {
   }
   return result
 }
-function makeCaptions(script, ctx, width, seconds, sound, font, place, cuts) {
+function makeCaptions(script, ctx, width, seconds, sound, font, place, cuts, visual) {
+  // In a speaking clip the lower place is on the chest: below it stands what is on the desk.
+  if (visual?.talk && !['high', 'middle'].includes(place)) place = 'chest'
+  // It also knows when each part of its line is heard, for as many rows as it has parts.
+  const rows = script.split('\n').filter((x) => x.trim()), parts = !cuts && visual?.talk && visual.parts
+  if (parts?.length === rows.length) {
+    const painters = rows.map((row, i) =>
+      captions(row, ctx, width, Math.max(.5, (parts[i + 1]?.start ?? seconds) - parts[i].start), null, font, place))
+    return (t) => {
+      const i = Math.max(0, parts.findLastIndex((part) => t >= part.start))
+      painters[i](Math.max(0, t - parts[i].start))
+    }
+  }
   if (!cuts) return captions(script, ctx, width, seconds, sound, font, place)
   const painters = cuts.map((c) =>
     captions(c.text, ctx, width, (c.to - c.from) / fps, null, font, place),
@@ -1096,6 +1108,7 @@ export async function preview(visual, d) {
       d.font,
       d.place,
       segments(d.cuts, d.script.trim(), Math.round(+d.seconds * fps), d.font),
+      visual,
     )(0)
     return canvas
   } finally {
@@ -1147,7 +1160,7 @@ function captions(text, ctx, width, seconds, sound, font, place) {
     page.forEach((s, i) => {
       const y =
         ctx.canvas.height *
-          (place === 'high' ? 0.24 : place === 'middle' ? 0.54 : 0.82) -
+          (place === 'high' ? 0.24 : place === 'middle' ? 0.54 : place === 'chest' ? 0.66 : 0.82) -
         (page.length - i - 1) * 75
       if (font === 'panel') {
         ctx.fillStyle = '#111018cb'
@@ -1320,6 +1333,8 @@ export async function render({
       font,
       place,
       timeline,
+      // Another voice has other times. Without one the subtitles go with the lips.
+      audio && audio !== visual ? { talk: visual.talk } : visual,
     )
     output = new Output({
       format: new Mp4OutputFormat(generated ? { metadataFormat: 'mdta' } : {}),

@@ -2235,7 +2235,7 @@ async function restore(file) {
         const clip = await generatedMedia(item)
         if (key !== token) return
         if (row.design === true || clip) item.design = true
-        if (kind === 'video' && item.design && row.talk === true) item.talk = true
+        if (kind === 'video' && item.design && row.talk === true) Object.assign(item, { talk: true, parts: spokenParts(row.parts) })
         if (clip?.native) Object.assign(item, clipFacts(clip))
         else if (kind === 'video' && item.design && typeof row.native === 'string' && row.native.length <= 80)
           item.native = row.native
@@ -3372,7 +3372,7 @@ function cutSheet(cuts, source) {
     el(
       'p',
       'meta',
-      (video.design ? '取消勾选会移除该句的画面。' : '取消勾选会同时移除该句的画面和原声。') +
+      (video.talk ? '取消勾选会同时移除该句的画面和声音。' : video.design ? '取消勾选会移除该句的画面。' : '取消勾选会同时移除该句的画面和原声。') +
         '只拼接勾选的时间段，句间空白不保留。应用后将替换当前文案，保留原文件。',
     ),
     status,
@@ -5050,7 +5050,8 @@ function videoTask(task) {
           throw Object.assign(Error((state.gone ? '' : '生成失败。') + (state.error || 'Agnes 没有说明原因。')), { final: true })
         if (state.status === 'in_progress') progress.value = state.progress / 100
         const waited = Math.floor((Date.now() - task.created) / 60000)
-        status.textContent = (state.status === 'in_progress' ? '生成中 ' + state.progress + '%'
+        status.textContent = (state.again ? '刚才画好的一条里有错字，已经丢弃，正在重新生成。' : '') +
+          (state.status === 'in_progress' ? '生成中 ' + state.progress + '%'
           : { model: '等待这台 Mac 上的另一个模型任务结束', memory: '等待空闲内存，可以关闭一些占用内存的程序' }[state.waits] || '排队中') +
           (state.left ? '，还要' + minutes(state.left) : waited ? ' · 已等待 ' + waited + ' 分钟' : '')
       } catch (err) {
@@ -5200,8 +5201,8 @@ function talkSheet() {
       if (again || talkWork.line !== text) {
         status.textContent = '正在用视频里的声音读新台词，约 40 秒…'
         delete talkWork.line
-        talkWork.heard = (await talkRequest('voice', { talk_id, text, ...(again ? { again } : {}) }, signal)).heard
-        talkWork.line = text
+        const { heard, parts } = await talkRequest('voice', { talk_id, text, ...(again ? { again } : {}) }, signal)
+        Object.assign(talkWork, { heard, parts, line: text })
       }
       status.textContent = '正在换场景…'
       await talkRequest('scene', { talk_id, room: room.value, laptop: prop.value, size: size.value }, signal)
@@ -5224,11 +5225,11 @@ function talkSheet() {
   const start = async () => {
     if (!grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
     // The clip belongs to what was just seen and heard, and to this role.
-    const { id: talk_id, line: text } = talkWork, fields = [source, room, prop, size, line, grant.box, make, ...result.querySelectorAll('button')]
+    const { id: talk_id, line: text, parts } = talkWork, fields = [source, room, prop, size, line, grant.box, make, ...result.querySelectorAll('button')]
     for (const field of fields) field.disabled = true
     try {
       const reply = await talkRequest('film', { talk_id })
-      const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text, role: owner }
+      const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text, parts, role: owner }
       try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
       if (key === token || task.unsaved) videoTask(task)
     } finally {
@@ -5248,14 +5249,22 @@ function talkSheet() {
   }
   line.focus()
 }
-// The draft takes the clip with its own sound and the line as its subtitle, unless
-// somebody is working on another text.
+// When each part of a speaking clip's line is heard. It stays with the clip.
+function spokenParts(parts) {
+  const fine = Array.isArray(parts) && parts.length > 0 && parts.length <= 60 && parts.every((x, i) =>
+    typeof x?.text === 'string' && x.text.trim() && x.text.length <= 60 && !x.text.includes('\n') &&
+    x.start >= (parts[i - 1]?.start ?? 0) && x.start <= 60)
+  return fine ? parts.map(({ text, start }) => ({ text, start })) : undefined
+}
+// The draft takes the clip with its own sound and the line as its subtitles, one row for
+// each part, unless somebody is working on another text. Another clip of the same line
+// takes the place of the first one.
 function useTalk(film, line) {
-  const d = draft()
-  if (!film || d.cuts || (d.script.trim() && d.script.trim() !== line)) return false
+  const d = draft(), rows = film?.parts?.map((x) => x.text).join('\n') || line
+  if (!film || d.cuts || (d.script.trim() && ![line, rows].includes(d.script.trim()))) return false
   startShape(d, film)
   Object.assign(d, { visual: film.id, reference: film.id, speaker: 'original', seconds: startLength(film), ...(d.font === 'off' ? { font: 'white' } : {}) })
-  writeText(line)
+  writeText(rows)
   go('create')
   toast('已保存，并放进创作页。核对字幕后就可以导出成片')
   return true
@@ -5281,7 +5290,7 @@ function videoReview(task, original, smooth, problem) {
         if (madeHere(task.model)) dropClip(task).catch(() => {}) // the library has it now
       }
     } catch { /* The saved clip matters more than its old task row. */ }
-  }, task.talk)
+  }, task.talk, task.parts)
   const end = cleanup
   cleanup = () => {
     end()
@@ -5290,12 +5299,22 @@ function videoReview(task, original, smooth, problem) {
   }
   if (problem) body.append(button('重新取回并补帧', () => videoTask(task)))
   body.append(button('下载原始文件', async () => {
-    if (!source) try {
-      const file = await videoRequest('video-file', { video_id: task.id, model: task.model }, signal, 'blob')
-      source = URL.createObjectURL((await labelled(file, signal, drawnFacts)).blob)
-    } catch (err) {
-      if (signal.aborted) return // the sheet was closed
-      throw err
+    if (!source) {
+      // Saving or deleting the clip would take the file away on its way here.
+      const others = [...body.querySelectorAll('button')], note = el('p', 'tip', '正在从工作室取回原始文件…')
+      note.setAttribute('role', 'status')
+      for (const other of others) other.disabled = true
+      body.append(note)
+      try {
+        const file = await videoRequest('video-file', { video_id: task.id, model: task.model }, signal, 'blob')
+        source = URL.createObjectURL((await labelled(file, signal, drawnFacts)).blob)
+      } catch (err) {
+        if (signal.aborted) return // the sheet was closed
+        throw err
+      } finally {
+        for (const other of others) other.disabled = false
+        note.remove()
+      }
     }
     download(source, name + '-原始.mp4').click()
   }))
@@ -5303,14 +5322,14 @@ function videoReview(task, original, smooth, problem) {
   if (madeHere(task.model)) body.append(dropButton(task, '删除这段视频', '这段视频还没有保存，删除后不能恢复。'))
 }
 // The last look at a generated clip before it becomes material of the role.
-function clipSheet(title, file, clip, notes, saved = () => {}, talk = '') {
+function clipSheet(title, file, clip, notes, saved = () => {}, talk = '', parts) {
   const owner = { ...current() }, control = new AbortController()
   const url = URL.createObjectURL(file), player = media('video', url)
   player.className = 'extract'
   const key = show(title, player, el('p', 'meta', '模型原始输出 · ' + clip.native), ...notes,
     button('保存到「' + owner.name + '」', async () => {
       const item = { id: uid(), role: owner.id, kind: 'video', name: file.name, created: Date.now(), blob: file,
-        design: true, ...(talk ? { talk: true } : {}), ...clipFacts(clip) }
+        design: true, ...(talk ? { talk: true, parts: spokenParts(parts) } : {}), ...clipFacts(clip) }
       await save(item,
         undefined, { owner, inputs: [], signal: control.signal, valid: () => key === token && active === owner.id })
       saved()
