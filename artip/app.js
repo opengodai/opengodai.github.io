@@ -5161,6 +5161,8 @@ function talkSheet() {
     if (!text || severe(text)) throw Error('请填写安全的台词。')
     if (!film) throw Error('这段视频已经不在素材库里，请重新选择。')
     if (!grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
+    if (globalThis.artipRemote === true && talkWork?.source !== film.id && film.blob.size > 95e6) // the way through the internet takes no more
+      throw Error('这段视频超过 95 MB，经公网传不到工作室。请截取 30 秒左右说话清楚的一段，重新导入后再试。')
     const fields = [source, room, prop, size, line, grant.box, make]
     for (const field of fields) field.disabled = true
     body.querySelector('.error')?.remove()
