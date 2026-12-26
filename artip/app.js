@@ -1267,7 +1267,7 @@ function reconcileMedia(d, list, voices) {
     d.speaker = 'mute'
     notice = '原画面不可用，已清除剪辑时间。请重新选择画面和声音。'
   } else if (d.speaker && d.speaker !== 'mute' &&
-    !(d.speaker === 'original' && visual?.kind === 'video' && !visual.design) &&
+    !(d.speaker === 'original' && visual?.kind === 'video' && (!visual.design || visual.talk)) &&
     !voices.some((x) => x.id === d.speaker)) {
     notice = d.speaker === 'original' && visual?.kind === 'video'
       ? 'AI 生成的画面没有可核对的原声，已切换为无声。可另选录音或配音。'
@@ -1333,7 +1333,7 @@ function creation() {
             startShape(d, x)
           }
           d.visual = x.id
-          if (x.kind === 'video' && !x.design) d.speaker = 'original'
+          if (x.kind === 'video' && (!x.design || x.talk)) d.speaker = 'original'
           else if (x.kind === 'video' && d.speaker === 'original') d.speaker = 'mute'
           d.reference = x.kind === 'video' ? x.id : ''
           creation()
@@ -1362,7 +1362,8 @@ function creation() {
   $('editMode').textContent = !d.visual
     ? '请在角色页选择已授权的画面。'
     : isMovie && !isOriginal
-      ? 'AI 生成的画面，成片会带生成标识。不使用视频自带的声音，人物不会按文案说话，导演提示也不生效。'
+      ? get(d.visual).talk ? 'AI 口播视频，成片会带生成标识。声音和嘴形已经对好，修改文案只会改变字幕，导演提示不生效。'
+        : 'AI 生成的画面，成片会带生成标识。不使用视频自带的声音，人物不会按文案说话，导演提示也不生效。'
     : isMovie
       ? d.speaker === 'original' ? '保留同期声和原片动作，修改文案只会改变字幕。'
         : d.speaker === 'mute' ? '导出无声原片，保留画面中的口型和动作。'
@@ -1373,7 +1374,7 @@ function creation() {
   d.speaker = select(
     'speaker',
     [
-      ...(isOriginal ? [['original', '使用原视频声音']] : []),
+      ...(isOriginal ? [['original', '使用原视频声音']] : isMovie && get(d.visual).talk ? [['original', '使用口播视频的声音']] : []),
       ...voices.map((x) => [x.id, x.name]),
       ['mute', '无声 · 仅字幕'],
     ],
@@ -1652,9 +1653,9 @@ async function generate() {
   if (d.speaker !== 'mute' && (!audio || audio.role !== active ||
       audio.kind !== (d.speaker === 'original' ? 'video' : 'voice')))
     throw Error('所选音轨不可用，请重新选择或明确选择无声。')
-  const clip = visual.kind === 'video' && visual.design
-  if (!d.script.trim() && !(d.font === 'off' && visual.kind === 'video' && d.speaker === (clip ? 'mute' : 'original')))
-    throw Error('请填写文案，或选择' + (clip ? '无声' : '原视频声音') + '并关闭字幕。')
+  const clip = visual.kind === 'video' && visual.design, dumb = clip && !visual.talk
+  if (!d.script.trim() && !(d.font === 'off' && visual.kind === 'video' && d.speaker === (dumb ? 'mute' : 'original')))
+    throw Error('请填写文案，或选择' + (dumb ? '无声' : '原视频声音') + '并关闭字幕。')
   if (
     (!d.cuts && !Number.isInteger(+d.seconds)) ||
     +d.seconds < 1 ||
@@ -2231,6 +2232,7 @@ async function restore(file) {
         const clip = await generatedMedia(item)
         if (key !== token) return
         if (row.design === true || clip) item.design = true
+        if (kind === 'video' && item.design && row.talk === true) item.talk = true
         if (clip?.native) Object.assign(item, clipFacts(clip))
         else if (kind === 'video' && item.design && typeof row.native === 'string' && row.native.length <= 80)
           item.native = row.native
@@ -2940,7 +2942,8 @@ function checkpoints(d) {
   } else if (sound && !player) $('listen').prepend(media('voice', src(sound)))
   $('soundHint').textContent = issue || (
     d.speaker === 'original'
-      ? '当前使用原片声音。改字只改变字幕，换口播请重录或导入新音轨。'
+      ? get(d.visual)?.talk ? '当前使用口播视频的声音。改字只改变字幕，换台词请重新生成 AI 口播。'
+        : '当前使用原片声音。改字只改变字幕，换口播请重录或导入新音轨。'
       : d.speaker === 'mute'
         ? '当前为无声作品。需要口播可在下方写稿后录音。'
         : androidApp
@@ -3384,7 +3387,7 @@ function cutSheet(cuts, source) {
         d.visual = video.id
         d.cuts = spans
         d.seconds = String(Number((count / 30).toFixed(4)))
-        if (!video.design) d.speaker = 'original'
+        if (!video.design || video.talk) d.speaker = 'original'
         else if (d.speaker === 'original') d.speaker = 'mute'
         writeText(text)
         close()
@@ -3515,7 +3518,7 @@ function checkCut(d) {
   const lines = d.script.split('\n')
   if (lines.length !== d.cuts.length || (lines.some((s) => !s.trim()) &&
       !(d.cuts.length === 1 && d.font === 'off' &&
-        d.speaker === (get(d.visual)?.design ? 'mute' : 'original'))))
+        d.speaker === (get(d.visual)?.design && !get(d.visual).talk ? 'mute' : 'original'))))
     throw Error('请保持一行对应一句。删句请点“调整片段”。')
   if (get(d.visual)?.kind !== 'video') throw Error('分段剪辑需要原视频')
 }
@@ -3525,8 +3528,9 @@ function runRender() {
       film && !clip && directionText(d).trim() &&
       appliedDirections.get(d) !== renderSnapshot(d))
     throw Error('有未核对的导演要求。请在镜头页解析并应用，或清空要求后按手动设置剪辑。')
-  if (!d.script.trim() && !(d.font === 'off' && film && d.speaker === (clip ? 'mute' : 'original')))
-    throw Error('请填写文案，或选择' + (clip ? '无声' : '原视频声音') + '并关闭字幕。')
+  const dumb = clip && !get(d.visual).talk
+  if (!d.script.trim() && !(d.font === 'off' && film && d.speaker === (dumb ? 'mute' : 'original')))
+    throw Error('请填写文案，或选择' + (dumb ? '无声' : '原视频声音') + '并关闭字幕。')
   if (!get(d.visual)) throw Error('请先选择形象或视频')
   if (!$('renderRights').checked) throw Error('请核对内容并确认授权')
   const issue = voiceIssue(d, get(d.speaker))
@@ -4261,6 +4265,7 @@ if (imageStudioAvailable) {
   $('imageStudio').hidden = false
   on($('imageStudio'), () => withStudio(() => withRole(imageSheet)))
   on($('videoStudio'), () => withStudio(() => withRole(videoSheet)))
+  on($('talkStudio'), () => withStudio(() => withRole(talkSheet)))
   readStudio().catch(() => {})
 }
 async function readStudio() {
@@ -4305,6 +4310,8 @@ function labelStudio() {
   const agnes = studio?.provider === 'agnes', local = studio?.localVideo, waiting = videoTasks().length
   $('imageModel').textContent = (agnes ? agnesModel('image') : 'GPT-Image-2.6') + ' · 用文字生成图片'
   $('videoStudio').hidden = !agnes && !local
+  $('talkStudio').hidden = !studio?.talk
+  $('talkTip').hidden = !!studio?.talk
   if (agnes || local) $('videoModel').textContent = (local ? 'LTX-2.5' : agnesModel('video')) + ' · ' +
     (waiting ? waiting + ' 个任务待取回' : local ? '在这台 Mac 上生成' : '用文字生成视频')
   const terms = agnes ? '免费服务的内容可能用于改进其产品和模型，付费模型会扣除账户余额。' : '按 API 用量计费。'
@@ -5094,11 +5101,138 @@ function dropButton(task, label, text) {
     close()
   }), 'danger')
 }
+// A person from one of the role's own videos says a new line. The studio takes the
+// picture and the voice out of the video, seats the person in another room, and
+// lets this Mac draw the clip. The steps before the clip can be repeated.
+let talkWork = null
+async function talkRequest(step, data, signal, type = 'json') {
+  const film = data instanceof Blob
+  let reply
+  try {
+    const res = await fetch('/artip/api/talk/' + step, {
+      method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
+      headers: { 'Content-Type': film ? 'video/mp4' : 'application/json', 'X-ArtIP-Consent': 'own-likeness-v1' },
+      body: film ? data : JSON.stringify(data),
+    })
+    reply = await (res.ok ? res[type]() : res.json())
+    if (res.ok) return reply
+    if (res.status === 410) talkWork = null // the studio has cleared its folder
+  } catch {
+    signal?.throwIfAborted()
+    throw Error('本机工作室没有完整回应，请稍后再试。')
+  }
+  throw Error(reply?.error || '本机工作室返回了无效结果。')
+}
+function talkSheet() {
+  const films = assets('video').filter((x) => !x.design), control = new AbortController(), signal = control.signal
+  if (!films.length) {
+    show('AI 口播', el('p', 'tip', '先导入一段视频：一个人正对镜头说话，看得到上半身，光线充足，10 秒以上。形象和声音都从这段视频里提取。'),
+      button('导入视频', () => $('movieIP').click(), 'primary'))
+    return
+  }
+  const source = el('select'), room = el('select'), prop = el('select'), size = el('select')
+  for (const x of films) source.add(new Option(x.name, x.id))
+  source.value = films.some((x) => x.id === talkWork?.source) ? talkWork.source : films[0].id
+  for (const x of studio.talk.rooms) room.add(new Option(x.name, x.id))
+  for (const [name, id] of [['一台电脑', 'plain'], ['MacBook Pro，带苹果标志', 'apple'], ['不放东西', 'none']]) prop.add(new Option(name, id))
+  for (const [name, id] of [['半身', 'medium'], ['近一些', 'close']]) size.add(new Option(name, id))
+  room.value = talkWork?.room || studio.talk.rooms[0].id
+  prop.value = talkWork?.prop || 'plain'
+  size.value = talkWork?.size || 'medium'
+  const line = Object.assign(el('textarea'), { maxLength: studio.talk.most, rows: 3, value: talkWork?.line || '',
+    placeholder: '例如，大家好，欢迎来到我的小店，今天给大家介绍一款新茶' })
+  const grant = consent('画面里是我本人，或者我已得到对方同意，可以用这个形象和声音生成新的口播。')
+  const count = el('p', 'meta'), status = el('p', 'tip'), result = el('div')
+  status.setAttribute('role', 'status')
+  let urls = []
+  const clear = () => {
+    result.replaceChildren()
+    for (const url of urls) URL.revokeObjectURL(url)
+    urls = []
+  }
+  const changed = () => {
+    const chars = line.value.replace(/[\s，。？！、…；：,.!?]/gu, '').length
+    count.textContent = chars ? '约 ' + Math.max(1, Math.round(chars / 4.3)) + ' 秒。一段最长约 11 秒，不超过 ' + studio.talk.most + ' 个字。' : '一段最长约 11 秒，约 45 个字。'
+    clear()
+  }
+  line.oninput = source.onchange = room.onchange = prop.onchange = size.onchange = changed
+  const prepare = (again) => async () => {
+    const text = line.value.trim(), film = get(source.value)
+    if (!text || severe(text)) throw Error('请填写安全的台词。')
+    if (!film) throw Error('这段视频已经不在素材库里，请重新选择。')
+    if (!grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
+    const fields = [source, room, prop, size, line, grant.box, make]
+    for (const field of fields) field.disabled = true
+    body.querySelector('.error')?.remove()
+    clear()
+    try {
+      if (talkWork?.source !== film.id) {
+        status.textContent = '正在从视频里提取形象，约 20 秒…'
+        const { talk_id: id } = await talkRequest('video', film.blob, signal)
+        talkWork = { source: film.id, id }
+      }
+      const talk_id = talkWork.id
+      if (again || talkWork.line !== text) {
+        status.textContent = '正在用视频里的声音读新台词，约 40 秒…'
+        delete talkWork.line
+        talkWork.heard = (await talkRequest('voice', { talk_id, text }, signal)).heard
+        talkWork.line = text
+      }
+      status.textContent = '正在换场景…'
+      await talkRequest('scene', { talk_id, room: room.value, laptop: prop.value, size: size.value }, signal)
+      Object.assign(talkWork, { room: room.value, prop: prop.value, size: size.value })
+      const [voice, picture] = await Promise.all(['voice', 'picture'].map((name) => talkRequest('file', { talk_id, name }, signal, 'blob')))
+      if (key !== token) return
+      urls = [voice, picture].map((blob) => URL.createObjectURL(blob))
+      const image = Object.assign(el('img', 'extract'), { src: urls[1], alt: '视频的第一帧' })
+      result.replaceChildren(el('h3', '', '声音'), media('voice', urls[0]),
+        el('small', '', '识别出的内容：' + talkWork.heard), el('h3', '', '画面'), image,
+        el('p', 'tip', '这是视频的第一帧。口型、表情和动作会按上面的声音生成，' + minutes(Math.round(studio.localVideo.seconds[10] * 1.7)) + '，期间电脑会比较忙。'),
+        button('生成视频', start, 'primary'), button('重新配音', prepare(true)))
+    } catch (err) {
+      if (key === token) throw err
+    } finally {
+      for (const field of fields) field.disabled = false
+      status.textContent = ''
+    }
+  }
+  const start = async () => {
+    const reply = await talkRequest('film', { talk_id: talkWork.id }), text = talkWork.line
+    const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text }
+    try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
+    if (key === token || task.unsaved) videoTask(task)
+  }
+  const make = button('提取形象和声音', prepare(false), 'primary')
+  const key = show('AI 口播', el('p', 'tip', '从一段视频里提取形象和声音，换一个场景，说你写的新台词。视频只交给你自己的工作室处理，一天后自动清除。'),
+    el('label', '', '视频', source), el('label', '', '台词', line), count,
+    el('label', '', '场景', room), el('div', 'split', el('label', '', '桌上', prop), el('label', '', '取景', size)),
+    grant.node, status, make, result)
+  changed()
+  cleanup = () => {
+    control.abort()
+    clear()
+  }
+  line.focus()
+}
+// The draft takes the clip with its own sound and the line as its subtitle, unless
+// somebody is working on another text.
+function useTalk(film, line) {
+  const d = draft()
+  if (!film || (d.script.trim() && d.script.trim() !== line)) return false
+  delete d.cuts
+  startShape(d, film)
+  Object.assign(d, { visual: film.id, reference: film.id, speaker: 'original', seconds: startLength(film) })
+  writeText(line)
+  go('create')
+  toast('已保存，并放进创作页。核对字幕后就可以导出成片')
+  return true
+}
 function videoReview(task, original, smooth, problem) {
-  const clip = smooth || original, name = 'AI视频-' + task.model + '-' + task.created
+  const clip = smooth || original, name = (task.talk ? 'AI口播-' : 'AI视频-') + task.model + '-' + task.created
   const source = URL.createObjectURL(original.blob)
-  clipSheet('核对 AI 视频', new File([clip.blob], name + '.mp4', { type: 'video/mp4' }), clip, [
+  clipSheet(task.talk ? '核对 AI 口播' : '核对 AI 视频', new File([clip.blob], name + '.mp4', { type: 'video/mp4' }), clip, [
     ...(problem ? [el('p', 'riskNote', problem + '画面仍为 ' + +original.fps.toFixed(2) + ' fps，剪辑导出不接受，可以下载原始文件使用。')] : []),
+    ...(task.talk ? [el('p', 'tip', '画面和声音都由 AI 生成，不是真实拍摄。请打开声音完整看一遍，确认长相、声音和嘴形都合适，再保存。台词：' + task.talk)] : []),
     el('p', 'tip', (smooth
       ? '请完整播放后再保存，留意快速移动的部分。补出的画面由这台电脑根据前后画面推算，整段画面重新编码过' +
         (clip.sound ? '，声音没有改动。' : '。')
@@ -5112,7 +5246,7 @@ function videoReview(task, original, smooth, problem) {
         if (madeHere(task.model)) dropClip(task).catch(() => {}) // the library has it now
       }
     } catch { /* The saved clip matters more than its old task row. */ }
-  })
+  }, task.talk)
   const end = cleanup
   cleanup = () => {
     end()
@@ -5124,19 +5258,21 @@ function videoReview(task, original, smooth, problem) {
   if (madeHere(task.model)) body.append(dropButton(task, '删除这段视频', '这段视频还没有保存，删除后不能恢复。'))
 }
 // The last look at a generated clip before it becomes material of the role.
-function clipSheet(title, file, clip, notes, saved = () => {}) {
+function clipSheet(title, file, clip, notes, saved = () => {}, talk = '') {
   const owner = { ...current() }, control = new AbortController()
   const url = URL.createObjectURL(file), player = media('video', url)
   player.className = 'extract'
   const key = show(title, player, el('p', 'meta', '模型原始输出 · ' + clip.native), ...notes,
     button('保存到「' + owner.name + '」', async () => {
-      await save({ id: uid(), role: owner.id, kind: 'video', name: file.name, created: Date.now(), blob: file,
-        design: true, ...clipFacts(clip) },
+      const item = { id: uid(), role: owner.id, kind: 'video', name: file.name, created: Date.now(), blob: file,
+        design: true, ...(talk ? { talk: true } : {}), ...clipFacts(clip) }
+      await save(item,
         undefined, { owner, inputs: [], signal: control.signal, valid: () => key === token && active === owner.id })
       saved()
       if (key !== token) return
       close()
       draw()
+      if (talk && clip.fps >= 29.95 && useTalk(get(item.id), talk)) return
       toast(clip.fps < 29.95 ? '已保存到素材库，但帧率不足，不能用于导出' : '已保存到素材库，可在创作页选为画面')
     }, 'primary'))
   cleanup = () => {
