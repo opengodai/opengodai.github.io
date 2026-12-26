@@ -3834,7 +3834,8 @@ document.addEventListener('click', async (e) => {
 })
 
 const androidApp = location.origin === 'https://appassets.androidplatform.net'
-const cloudAvailable = false
+const cloudAvailable = !androidApp && location.protocol === 'https:' &&
+  !/(^|\.)trycloudflare\.com\.?$/i.test(location.hostname)
 // The owner's link to the public page carries a ticket for the studio on the owner's
 // Mac. It is kept in this browser and leaves the address bar at once.
 const remoteStudio = (() => {
@@ -5042,7 +5043,22 @@ function videoTask(task) {
     }
     progress.removeAttribute('value')
     status.textContent = '已生成，正在取回并核对文件…'
-    const raw = await videoRequest('video-file', data, signal, 'blob')
+    // On the way through the internet a transfer can be cut although the studio is
+    // fine. The clip stays there, so fetching or converting it once more changes nothing.
+    const steady = async (path, body) => {
+      for (let n = 1; ; n++) {
+        try {
+          return await videoRequest(path, body, signal, 'blob')
+        } catch (err) {
+          if (!err.lost || n === 3 || globalThis.artipRemote !== true) throw err
+          const text = status.textContent
+          status.textContent = '连接中断，稍后自动重试。'
+          await pause(10000 * n, signal)
+          status.textContent = text
+        }
+      }
+    }
+    const raw = await steady('video-file', data)
     const { markGenerated } = await import('/artip/render.js')
     const clip = await markGenerated(raw, signal, here ? drawnFacts : undefined)
     let smooth, problem
@@ -5050,7 +5066,7 @@ function videoTask(task) {
     if (clip.fps < 29.95) {
       status.textContent = '原始画面为 ' + +clip.fps.toFixed(2) + ' fps，正在本机补帧到 30 fps…'
       try {
-        const result = await markGenerated(await videoRequest('motion', clip.blob, signal, 'blob'), signal,
+        const result = await markGenerated(await steady('motion', clip.blob), signal,
           clip.native + '，已在本机补帧到 30 fps')
         if (result.fps < 29.95 || result.width !== clip.width || result.height !== clip.height ||
             result.sound !== clip.sound || result.seconds < clip.seconds - .05)
