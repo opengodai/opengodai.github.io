@@ -2235,7 +2235,7 @@ async function restore(file) {
         const clip = await generatedMedia(item)
         if (key !== token) return
         if (row.design === true || clip) item.design = true
-        if (kind === 'video' && item.design && row.talk === true) Object.assign(item, { talk: true, parts: spokenParts(row.parts) })
+        if (kind === 'video' && item.design && row.talk === true) Object.assign(item, { talk: true, parts: spokenParts(row.parts), ...(row.pose === 'stand' ? { pose: 'stand' } : {}) })
         if (clip?.native) Object.assign(item, clipFacts(clip))
         else if (kind === 'video' && item.design && typeof row.native === 'string' && row.native.length <= 80)
           item.native = row.native
@@ -4691,8 +4691,8 @@ function imageSheet() {
     agnes ? el('p', 'meta', '模型 · ' + agnes) : el('label', '', 'GPT-Image-2.6', model),
     el('label', '', '图片描述', prompt),
     el('p', 'tip', agnes
-      ? '1024 × 1024 · 仅发送文字，请勿填写私密信息。免费服务的内容可能用于改进其产品和模型，付费模型会扣除账户余额。'
-      : '1024 × 1024 · 低画质试稿。仅发送文字，请勿填写私密信息。按 OpenAI API 用量计费。'),
+      ? '1024 × 1024 · 仅发送文字，请勿填写私密信息。没有写明国家或地区时，会补一句人物是当代中国人。免费服务的内容可能用于改进其产品和模型，付费模型会扣除账户余额。'
+      : '1024 × 1024 · 低画质试稿。仅发送文字，请勿填写私密信息。没有写明国家或地区时，会补一句人物是当代中国人。按 OpenAI API 用量计费。'),
     grant.node, status, submit)
   prompt.focus()
 }
@@ -4883,7 +4883,7 @@ function videoSheet() {
     el('label', '', '画面描述', prompt),
     el('div', 'split', el('label', '', '时长', seconds), el('label', '', '画幅', ratio), el('label', '', '画质', size)),
     price,
-    el('p', 'tip', '只发送上面的描述，不会发送角色的照片、视频或录音。生成的人物不是角色本人，也不会按文案说话，不能代替真人口播。免费服务的内容可能用于改进其产品和模型，请勿填写私密信息。'),
+    el('p', 'tip', '只发送上面的描述，不会发送角色的照片、视频或录音。没有写明国家或地区时，会补一句人物是当代中国人。生成的人物不是角色本人，也不会按文案说话，不能代替真人口播。免费服务的内容可能用于改进其产品和模型，请勿填写私密信息。'),
     grant.node, status, submit)
   refreshVideos = refresh
   cleanup = () => {
@@ -4953,7 +4953,7 @@ function localVideoSheet(from) {
     facts,
     el('p', 'tip', (claude
       ? '画面由这台 Mac 生成，视频不会上传。LTX-2.5 更能照着详细的英文描述来画，可以先请 Claude 改写，核对后再生成。只有改写时才会发送描述。'
-      : '画面由这台 Mac 生成，描述和视频都不会上传。LTX-2.5 更能照着详细的英文描述来画。') + '生成的人物不是角色本人，也不会按文案说话，不能代替真人口播。'),
+      : '画面由这台 Mac 生成，描述和视频都不会上传。LTX-2.5 更能照着详细的英文描述来画。') + '没有写明国家或地区时，人物按当代中国人来画。生成的人物不是角色本人，也不会按文案说话，不能代替真人口播。'),
     ...(claude ? [grant.node, status, write] : []), plain)
   cleanup = () => control.abort()
   prompt.focus()
@@ -5141,6 +5141,7 @@ async function talkRequest(step, data, signal, type = 'json') {
     reply = await (res.ok ? res[type]() : res.json())
     if (res.ok) return reply
     if (res.status === 410) talkWork = null // the studio has cleared its folder
+    if (res.status === 409 && step === 'film') delete talkWork?.picture // it was made by an older studio
   } catch {
     signal?.throwIfAborted()
     throw Error('本机工作室没有完整回应，请稍后再试。')
@@ -5154,14 +5155,20 @@ function talkSheet() {
       button('导入视频', () => $('movieIP').click(), 'primary'))
     return
   }
-  const source = el('select'), room = el('select'), prop = el('select'), size = el('select')
+  if (!studio.talk.poses) {
+    show('AI 口播', el('p', 'tip', '这台 Mac 上的工作室是旧版，画出来的人物手臂不完整，也不能站着。请在 Mac 的 ArtIP 文件夹里运行 ./ArtIP.command install 更新，再重新打开这个页面。'))
+    return
+  }
+  const source = el('select'), room = el('select'), pose = el('select'), prop = el('select'), size = el('select')
   for (const x of films) source.add(new Option(x.name, x.id))
   source.value = films.some((x) => x.id === talkWork?.source) ? talkWork.source : films[0].id
   for (const x of studio.talk.rooms) room.add(new Option(x.name, x.id))
-  for (const [name, id] of [['一台电脑', 'plain'], ['MacBook Pro，带苹果标志', 'apple'], ['不放东西', 'none']]) prop.add(new Option(name, id))
-  for (const [name, id] of [['半身', 'medium'], ['近一些', 'close']]) size.add(new Option(name, id))
-  room.value = talkWork?.room || studio.talk.rooms[0].id
-  prop.value = talkWork?.prop || 'plain'
+  for (const x of studio.talk.poses) pose.add(new Option(x.name, x.id))
+  for (const [name, id] of [['不放东西', 'none'], ['合上的电脑', 'plain'], ['合上的 MacBook Pro', 'apple']]) prop.add(new Option(name, id))
+  for (const [name, id] of [['标准', 'medium'], ['近一些', 'close']]) size.add(new Option(name, id))
+  room.value = (studio.talk.rooms.find((x) => x.id === talkWork?.room) || studio.talk.rooms[0]).id
+  pose.value = talkWork?.pose || studio.talk.poses[0].id
+  prop.value = talkWork?.prop || 'none'
   size.value = talkWork?.size || 'medium'
   const line = Object.assign(el('textarea'), { maxLength: studio.talk.most, rows: 3, value: talkWork?.line || '',
     placeholder: '例如，大家好，欢迎来到我的小店，今天给大家介绍一款新茶' })
@@ -5175,11 +5182,13 @@ function talkSheet() {
     urls = []
   }
   const changed = () => {
+    atDesk.hidden = pose.value === 'stand'
     const chars = line.value.replace(/[\s，。？！、…；：,.!?]/gu, '').length
     count.textContent = chars ? '约 ' + Math.max(1, Math.round(chars / 4.3)) + ' 秒。一段最长约 11 秒，不超过 ' + studio.talk.most + ' 个字。' : '一段最长约 11 秒，约 45 个字。'
     clear()
   }
-  line.oninput = source.onchange = room.onchange = prop.onchange = size.onchange = changed
+  line.oninput = source.onchange = room.onchange = pose.onchange = prop.onchange = size.onchange = changed
+  const atDesk = el('div', 'split', el('label', '', '桌上', prop), el('label', '', '取景', size)) // only for somebody who sits
   const prepare = (again) => async () => {
     const text = line.value.trim(), film = get(source.value)
     if (!text || severe(text)) throw Error('请填写安全的台词。')
@@ -5187,7 +5196,7 @@ function talkSheet() {
     if (!grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
     if (globalThis.artipRemote === true && talkWork?.source !== film.id && film.blob.size > 95e6) // the way through the internet takes no more
       throw Error('这段视频超过 95 MB，经公网传不到工作室。请截取 30 秒左右说话清楚的一段，重新导入后再试。')
-    const fields = [source, room, prop, size, line, grant.box, make]
+    const fields = [source, room, pose, prop, size, line, grant.box, make]
     for (const field of fields) field.disabled = true
     body.querySelector('.error')?.remove()
     clear()
@@ -5198,23 +5207,28 @@ function talkSheet() {
         talkWork = { source: film.id, id }
       }
       const talk_id = talkWork.id
-      if (again || talkWork.line !== text) {
+      if (again === 'voice' || talkWork.line !== text) {
         status.textContent = '正在用视频里的声音读新台词，约 40 秒…'
         delete talkWork.line
-        const { heard, parts } = await talkRequest('voice', { talk_id, text, ...(again ? { again } : {}) }, signal)
+        const { heard, parts } = await talkRequest('voice', { talk_id, text, ...(again ? { again: true } : {}) }, signal)
         Object.assign(talkWork, { heard, parts, line: text })
       }
-      status.textContent = '正在换场景…'
-      await talkRequest('scene', { talk_id, room: room.value, laptop: prop.value, size: size.value }, signal)
-      Object.assign(talkWork, { room: room.value, prop: prop.value, size: size.value })
+      // The picture stays while only the words change: what is drawn in it comes out differently each time.
+      const stands = pose.value === 'stand', wish = { room: room.value, pose: pose.value, prop: stands ? talkWork.prop : prop.value, size: stands ? talkWork.size : size.value }
+      if (again === 'picture' || !talkWork.picture || Object.keys(wish).some((x) => wish[x] !== talkWork[x])) {
+        status.textContent = '正在换场景，补画手臂' + (stands ? '和下半身' : '') + '，约半分钟到一分钟…'
+        delete talkWork.picture
+        await talkRequest('scene', { talk_id, room: wish.room, pose: wish.pose, laptop: prop.value, size: size.value }, signal)
+        Object.assign(talkWork, wish, { picture: true })
+      }
       const [voice, picture] = await Promise.all(['voice', 'picture'].map((name) => talkRequest('file', { talk_id, name }, signal, 'blob')))
       if (key !== token) return
       urls = [voice, picture].map((blob) => URL.createObjectURL(blob))
       const image = Object.assign(el('img', 'extract'), { src: urls[1], alt: '视频的第一帧' })
       result.replaceChildren(el('h3', '', '声音'), media('voice', urls[0]),
         el('small', '', '识别出的内容：' + talkWork.heard), el('h3', '', '画面'), image,
-        el('p', 'tip', '这是视频的第一帧。口型、表情和动作会按上面的声音生成，' + minutes(Math.round(studio.localVideo.seconds[10] * 1.7)) + '，期间电脑会比较忙。'),
-        button('生成视频', start, 'primary'), button('重新配音', prepare(true)))
+        el('p', 'tip', '这是视频的第一帧。头和上身来自视频，小臂、手' + (stands ? '和下半身' : '') + '是补画的，请看一下是否自然。口型、表情和动作会按上面的声音生成，' + minutes(Math.round(studio.localVideo.seconds[10] * 1.7)) + '，期间电脑会比较忙。'),
+        button('生成视频', start, 'primary'), button('重新配音', prepare('voice')), button('换一张画面', prepare('picture')))
     } catch (err) {
       if (key === token) throw err
     } finally {
@@ -5224,12 +5238,13 @@ function talkSheet() {
   }
   const start = async () => {
     if (!grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
+    if (!talkWork) throw Error('请先点“提取形象和声音”。')
     // The clip belongs to what was just seen and heard, and to this role.
-    const { id: talk_id, line: text, parts } = talkWork, fields = [source, room, prop, size, line, grant.box, make, ...result.querySelectorAll('button')]
+    const { id: talk_id, line: text, parts, pose: stance } = talkWork, fields = [source, room, pose, prop, size, line, grant.box, make, ...result.querySelectorAll('button')]
     for (const field of fields) field.disabled = true
     try {
       const reply = await talkRequest('film', { talk_id })
-      const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text, parts, role: owner }
+      const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text, parts, role: owner, ...(stance === 'stand' ? { pose: stance } : {}) }
       try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
       if (key === token || task.unsaved) videoTask(task)
     } finally {
@@ -5237,9 +5252,10 @@ function talkSheet() {
     }
   }
   const make = button('提取形象和声音', prepare(false), 'primary')
-  const key = show('AI 口播', el('p', 'tip', '从一段视频里提取形象和声音，换一个场景，说你写的新台词。视频只交给你自己的工作室处理，一天后自动清除。'),
+  const key = show('AI 口播', el('p', 'tip', '从一段视频里提取形象和声音，换一个场景，坐着或站着说你写的新台词。视频只交给你自己的工作室处理，一天后自动清除。'),
     el('label', '', '视频', source), el('label', '', '台词', line), count,
-    el('label', '', '场景', room), el('div', 'split', el('label', '', '桌上', prop), el('label', '', '取景', size)),
+    el('div', 'split', el('label', '', '场景', room), el('label', '', '姿势', pose)),
+    atDesk,
     grant.node, status, make, result,
     el('p', 'meta', 'LTX-2.5 · Built with Fish Audio'))
   changed()
@@ -5290,7 +5306,7 @@ function videoReview(task, original, smooth, problem) {
         if (madeHere(task.model)) dropClip(task).catch(() => {}) // the library has it now
       }
     } catch { /* The saved clip matters more than its old task row. */ }
-  }, task.talk, task.parts)
+  }, task.talk, task.parts, task.pose)
   const end = cleanup
   cleanup = () => {
     end()
@@ -5322,14 +5338,14 @@ function videoReview(task, original, smooth, problem) {
   if (madeHere(task.model)) body.append(dropButton(task, '删除这段视频', '这段视频还没有保存，删除后不能恢复。'))
 }
 // The last look at a generated clip before it becomes material of the role.
-function clipSheet(title, file, clip, notes, saved = () => {}, talk = '', parts) {
+function clipSheet(title, file, clip, notes, saved = () => {}, talk = '', parts, pose) {
   const owner = { ...current() }, control = new AbortController()
   const url = URL.createObjectURL(file), player = media('video', url)
   player.className = 'extract'
   const key = show(title, player, el('p', 'meta', '模型原始输出 · ' + clip.native), ...notes,
     button('保存到「' + owner.name + '」', async () => {
       const item = { id: uid(), role: owner.id, kind: 'video', name: file.name, created: Date.now(), blob: file,
-        design: true, ...(talk ? { talk: true, parts: spokenParts(parts) } : {}), ...clipFacts(clip) }
+        design: true, ...(talk ? { talk: true, parts: spokenParts(parts), ...(pose === 'stand' ? { pose } : {}) } : {}), ...clipFacts(clip) }
       await save(item,
         undefined, { owner, inputs: [], signal: control.signal, valid: () => key === token && active === owner.id })
       saved()

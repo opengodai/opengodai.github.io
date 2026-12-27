@@ -935,8 +935,8 @@ async function cutAudio(movie, origin, timeline, count, signal) {
   return result
 }
 function makeCaptions(script, ctx, width, seconds, sound, font, place, cuts, visual) {
-  // In a speaking clip the lower place is on the chest: below it stands what is on the desk.
-  if (visual?.talk && !['high', 'middle'].includes(place)) place = 'chest'
+  // Of somebody who sits and speaks the lower place is on the chest: below it lie the hands.
+  if (visual?.talk && visual.pose !== 'stand' && !['high', 'middle'].includes(place)) place = 'chest'
   // It also knows when each part of its line is heard, for as many rows as it has parts.
   const rows = script.split('\n').filter((x) => x.trim()), parts = !cuts && visual?.talk && visual.parts
   if (parts?.length === rows.length) {
@@ -1160,7 +1160,7 @@ function captions(text, ctx, width, seconds, sound, font, place) {
     page.forEach((s, i) => {
       const y =
         ctx.canvas.height *
-          (place === 'high' ? 0.24 : place === 'middle' ? 0.54 : place === 'chest' ? 0.66 : 0.82) -
+          (place === 'high' ? 0.24 : place === 'middle' ? 0.54 : place === 'chest' ? 0.63 : 0.82) -
         (page.length - i - 1) * 75
       if (font === 'panel') {
         ctx.fillStyle = '#111018cb'
@@ -1334,7 +1334,7 @@ export async function render({
       place,
       timeline,
       // Another voice has other times. Without one the subtitles go with the lips.
-      audio && audio !== visual ? { talk: visual.talk } : visual,
+      audio && audio !== visual ? { talk: visual.talk, pose: visual.pose } : visual,
     )
     output = new Output({
       format: new Mp4OutputFormat(generated ? { metadataFormat: 'mdta' } : {}),
