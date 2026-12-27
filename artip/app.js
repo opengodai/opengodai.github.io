@@ -4270,7 +4270,9 @@ if (imageStudioAvailable) {
   on($('imageStudio'), () => withStudio(() => withRole(imageSheet)))
   on($('videoStudio'), () => withStudio(() => withRole(videoSheet)))
   on($('talkStudio'), () => withStudio(() => withRole(talkSheet)))
-  readStudio().catch(() => {})
+  // The way to one's own Mac may be interrupted just now. Its entries appear once it is back.
+  const connect = () => readStudio().catch(() => { if (remoteStudio) setTimeout(connect, 15000) })
+  connect()
 }
 async function readStudio() {
   const res = await fetch('/artip/api/studio', { credentials: 'omit', redirect: 'error', cache: 'no-store' })
