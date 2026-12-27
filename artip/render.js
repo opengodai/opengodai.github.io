@@ -935,8 +935,9 @@ async function cutAudio(movie, origin, timeline, count, signal) {
   return result
 }
 function makeCaptions(script, ctx, width, seconds, sound, font, place, cuts, visual) {
-  // Of somebody who sits and speaks the lower place is on the chest: below it lie the hands.
-  if (visual?.talk && visual.pose !== 'stand' && !['high', 'middle'].includes(place)) place = 'chest'
+  // In a speaking clip from before December 27, 2026, of somebody who sits, the lower place is on
+  // the chest: below it lie the hands. Newer ones say their posture and leave room below the hands.
+  if (visual?.talk && !visual.pose && !(visual.created > Date.UTC(2026, 11, 27, 14)) && !['high', 'middle'].includes(place)) place = 'chest'
   // It also knows when each part of its line is heard, for as many rows as it has parts.
   const rows = script.split('\n').filter((x) => x.trim()), parts = !cuts && visual?.talk && visual.parts
   if (parts?.length === rows.length) {
@@ -1334,7 +1335,7 @@ export async function render({
       place,
       timeline,
       // Another voice has other times. Without one the subtitles go with the lips.
-      audio && audio !== visual ? { talk: visual.talk, pose: visual.pose } : visual,
+      audio && audio !== visual ? { talk: visual.talk, pose: visual.pose, created: visual.created } : visual,
     )
     output = new Output({
       format: new Mp4OutputFormat(generated ? { metadataFormat: 'mdta' } : {}),

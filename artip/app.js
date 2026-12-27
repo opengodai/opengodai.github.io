@@ -2235,7 +2235,7 @@ async function restore(file) {
         const clip = await generatedMedia(item)
         if (key !== token) return
         if (row.design === true || clip) item.design = true
-        if (kind === 'video' && item.design && row.talk === true) Object.assign(item, { talk: true, parts: spokenParts(row.parts), ...(row.pose === 'stand' ? { pose: 'stand' } : {}) })
+        if (kind === 'video' && item.design && row.talk === true) Object.assign(item, { talk: true, parts: spokenParts(row.parts), ...(['sit', 'stand'].includes(row.pose) ? { pose: row.pose } : {}) })
         if (clip?.native) Object.assign(item, clipFacts(clip))
         else if (kind === 'video' && item.design && typeof row.native === 'string' && row.native.length <= 80)
           item.native = row.native
@@ -5151,12 +5151,12 @@ async function talkRequest(step, data, signal, type = 'json') {
 function talkSheet() {
   const films = assets('video').filter((x) => !x.design), control = new AbortController(), signal = control.signal, owner = active
   if (!films.length) {
-    show('AI 口播', el('p', 'tip', '先导入一段视频：一个人正对镜头说话，看得到上半身，光线充足，10 秒以上。形象和声音都从这段视频里提取。'),
+    show('AI 口播', el('p', 'tip', '先导入一段视频：一个人正对镜头说话，头部拍全，看得到衣服，光线充足，10 秒以上。形象和声音都从这段视频里提取。'),
       button('导入视频', () => $('movieIP').click(), 'primary'))
     return
   }
-  if (!studio.talk.poses) {
-    show('AI 口播', el('p', 'tip', '这台 Mac 上的工作室是旧版，画出来的人物手臂不完整，也不能站着。请在 Mac 的 ArtIP 文件夹里运行 ./ArtIP.command install 更新，再重新打开这个页面。'))
+  if (!studio.talk.hands) {
+    show('AI 口播', el('p', 'tip', '这台 Mac 上的工作室是旧版，画出来的人物手臂不完整，也没有手势。请在 Mac 的 ArtIP 文件夹里运行 ./ArtIP.command install 更新，再重新打开这个页面。'))
     return
   }
   const source = el('select'), room = el('select'), pose = el('select'), prop = el('select'), size = el('select')
@@ -5202,7 +5202,7 @@ function talkSheet() {
     clear()
     try {
       if (talkWork?.source !== film.id) {
-        status.textContent = globalThis.artipRemote === true ? '正在把视频传到工作室并提取形象，网络慢时要几分钟…' : '正在从视频里提取形象，约 20 秒…'
+        status.textContent = globalThis.artipRemote === true ? '正在把视频传到工作室并提取形象，网络慢时要几分钟…' : '正在从视频里提取形象，约半分钟…'
         const { talk_id: id } = await talkRequest('video', film.blob, signal)
         talkWork = { source: film.id, id }
       }
@@ -5216,10 +5216,10 @@ function talkSheet() {
       // The picture stays while only the words change: what is drawn in it comes out differently each time.
       const stands = pose.value === 'stand', wish = { room: room.value, pose: pose.value, prop: stands ? talkWork.prop : prop.value, size: stands ? talkWork.size : size.value }
       if (again === 'picture' || !talkWork.picture || Object.keys(wish).some((x) => wish[x] !== talkWork[x])) {
-        status.textContent = '正在换场景，补画手臂' + (stands ? '和下半身' : '') + '，约半分钟到一分钟…'
+        status.textContent = '正在换场景，画出' + (stands ? '站直' : '坐直') + '的身体和双手，约半分钟到一分钟…'
         delete talkWork.picture
-        await talkRequest('scene', { talk_id, room: wish.room, pose: wish.pose, laptop: prop.value, size: size.value }, signal)
-        Object.assign(talkWork, wish, { picture: true })
+        const { plain } = await talkRequest('scene', { talk_id, room: wish.room, pose: wish.pose, laptop: prop.value, size: size.value }, signal)
+        Object.assign(talkWork, wish, { picture: true, plain: plain === true })
       }
       const [voice, picture] = await Promise.all(['voice', 'picture'].map((name) => talkRequest('file', { talk_id, name }, signal, 'blob')))
       if (key !== token) return
@@ -5227,7 +5227,8 @@ function talkSheet() {
       const image = Object.assign(el('img', 'extract'), { src: urls[1], alt: '视频的第一帧' })
       result.replaceChildren(el('h3', '', '声音'), media('voice', urls[0]),
         el('small', '', '识别出的内容：' + talkWork.heard), el('h3', '', '画面'), image,
-        el('p', 'tip', '这是视频的第一帧。头和上身来自视频，小臂、手' + (stands ? '和下半身' : '') + '是补画的，请看一下是否自然。口型、表情和动作会按上面的声音生成，' + minutes(Math.round(studio.localVideo.seconds[10] * 1.7)) + '，期间电脑会比较忙。'),
+        el('p', 'tip', '这是视频的第一帧。脸和头发来自视频，身体和衣服照着视频重新画过，请看一下是否合适。口型、表情和手势会按上面的声音生成，' + minutes(Math.round(studio.localVideo.seconds[10] * 1.7)) + '，期间电脑会比较忙。'),
+        ...(talkWork.plain ? [el('p', 'riskNote', '这次没有看清衣服的样式，只按颜色画了素色上衣。在 Mac 上打开 LM Studio，再点“换一张画面”，就会照着视频里的衣服画。')] : []),
         button('生成视频', start, 'primary'), button('重新配音', prepare('voice')), button('换一张画面', prepare('picture')))
     } catch (err) {
       if (key === token) throw err
@@ -5244,7 +5245,7 @@ function talkSheet() {
     for (const field of fields) field.disabled = true
     try {
       const reply = await talkRequest('film', { talk_id })
-      const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text, parts, role: owner, ...(stance === 'stand' ? { pose: stance } : {}) }
+      const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: '口播 · ' + shortNote(text), created: Date.now(), talk: text, parts, role: owner, pose: stance }
       try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
       if (key === token || task.unsaved) videoTask(task)
     } finally {
@@ -5345,7 +5346,7 @@ function clipSheet(title, file, clip, notes, saved = () => {}, talk = '', parts,
   const key = show(title, player, el('p', 'meta', '模型原始输出 · ' + clip.native), ...notes,
     button('保存到「' + owner.name + '」', async () => {
       const item = { id: uid(), role: owner.id, kind: 'video', name: file.name, created: Date.now(), blob: file,
-        design: true, ...(talk ? { talk: true, parts: spokenParts(parts), ...(pose === 'stand' ? { pose } : {}) } : {}), ...clipFacts(clip) }
+        design: true, ...(talk ? { talk: true, parts: spokenParts(parts), ...(pose ? { pose } : {}) } : {}), ...clipFacts(clip) }
       await save(item,
         undefined, { owner, inputs: [], signal: control.signal, valid: () => key === token && active === owner.id })
       saved()
