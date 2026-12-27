@@ -3862,8 +3862,9 @@ const remoteCopy = remoteStudio
 if (remoteStudio) {
   const [note, key] = remoteStudio.split('.'), plain = fetch.bind(globalThis)
   let address
-  // The Mac gets a new address whenever its tunnel starts, and leaves it in a note.
-  const find = () => address ||= plain('https://gist.githubusercontent.com/opengodai/' + note + '/raw/address',
+  // The Mac gets a new address whenever its tunnel starts, and leaves it in a note. GitHub hands
+  // out an old copy of the note for five minutes, unless it is asked in words of its own.
+  const find = () => address ||= plain('https://gist.githubusercontent.com/opengodai/' + note + '/raw/address?' + Date.now(),
     { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' })
     .then((res) => res.ok ? res.text() : '')
     .then((text) => {
