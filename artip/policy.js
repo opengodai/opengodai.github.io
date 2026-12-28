@@ -201,8 +201,9 @@ export function provenance(id = crypto.randomUUID()) {
       ContentProducer: 'OpenGodAI',
       ProduceID: id,
       ReservedCode1: '',
-      ContentPropagator: '',
-      PropagateID: '',
+      // At the first writing both are those of the producer: GB 45438-2025, appendix E.
+      ContentPropagator: 'OpenGodAI',
+      PropagateID: id,
       ReservedCode2: '',
     },
   })

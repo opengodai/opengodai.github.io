@@ -9,7 +9,7 @@
     <meta name="theme-color" content="#f8f8fb" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; connect-src 'self' blob: https://gist.githubusercontent.com https://*.trycloudflare.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; connect-src 'self' blob: https://gist.githubusercontent.com https://*.trycloudflare.com https://*.aliyuncs.com https://api.agnes-ai.cn https://apihub.agnes-ai.cn https://apihub.agnes-ai.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
     />
     <meta name="referrer" content="no-referrer" />
     <title>ArtIP · 本机视频创作</title>
@@ -176,7 +176,7 @@
         </button>
         <button class="quick" id="videoStudio" hidden>
           <i data-icon="video"></i>
-          <span>AI 生成视频<small id="videoModel"></small></span>
+          <span>AI 生成视频<small id="videoModel">用文字生成视频</small></span>
           <i data-icon="next"></i>
         </button>
         <div class="tiles" id="tiles"></div>
@@ -500,6 +500,9 @@
           <button id="install">
             <i data-icon="plus"></i>添加到主屏幕<i data-icon="next"></i>
           </button>
+          <button id="service">
+            <i data-icon="link"></i>AI 服务<i data-icon="next"></i>
+          </button>
           <button id="connect">
             <i data-icon="spark"></i>创作工具与隐私<i
               data-icon="next"
@@ -508,7 +511,10 @@
             <i data-icon="works"></i>隐私与用户协议<i
               data-icon="next"
             ></i></button
-          ><button id="contact">
+          ><button id="report">
+            <i data-icon="flag"></i>投诉与举报<i data-icon="next"></i>
+          </button>
+          <button id="contact">
             <i data-icon="mail"></i>联系我们<i data-icon="next"></i>
           </button>
         </div>

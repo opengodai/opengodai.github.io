@@ -1,0 +1,384 @@
+// AI services that somebody uses with a key of their own. The page asks them directly, and
+// nothing passes through ArtIP. Written after the official documentation as of 2026-12-29:
+// https://help.aliyun.com/zh/model-studio/ and https://wiki.agnes-ai.cn/ . README.md has the
+// single pages. The names of the models stand only here, because they change every few months.
+const models = {
+  bailian: {
+    think: 'qwen4-max', quick: 'qwen3.8-flash', picture: 'qwen-image-3.0-pro', enroll: 'voice-enrollment',
+    voice: 'qwen-audio-3.1-tts-plus', talk: 'wan2.7-i2v-2026-04-25', film: 'wan3.0-video', hear: 'qwen-audio-3.1-asr-flash',
+  },
+  agnes: { think: 'agnes-3.0-flash', quick: 'agnes-3.0-flash', picture: 'agnes-image-2.5-flash', film: 'agnes-video-2.5-flash' },
+}
+// Yuan for a second of film or for a piece, as the price list named them on that day.
+export const prices = {
+  bailian: { picture: .27, talk: { '720P': .6, '1080P': 1 }, film: { '720P': .6, '1080P': 1.2 }, speech: 1.4 / 10000 },
+  agnes: { picture: 0, film: { '720P': 0 } },
+}
+export const services = {
+  bailian: {
+    name: '阿里云百炼', maker: '阿里云', does: ['text', 'look', 'picture', 'talk', 'film', 'hear'],
+    keys: 'https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key', valid: /^sk-(?!sp-)[\x21-\x7e]{16,200}$/,
+  },
+  agnes: {
+    name: 'Agnes AI', maker: 'Agnes AI', does: ['text', 'look', 'picture', 'film'],
+    keys: 'https://platform.agnes-ai.cn/settings/apiKeys', valid: /^[\x21-\x7e]{16,200}$/,
+  },
+}
+export const model = (service, work) => models[service]?.[work] || ''
+
+// Every account of 百炼 has an address of its own, which stands beside the new key. It takes all
+// orders. What becomes of an order is only told at the common address: the other one lets no
+// page ask for that.
+const bailianHost = /\b([a-z0-9-]+)\.cn-beijing\.maas\.aliyuncs\.com\b/i, bailianTasks = 'https://dashscope.aliyuncs.com/api/v1/tasks/'
+// A key of Agnes belongs to one of two platforms. The second address leads to the
+// international one from mainland China as well.
+const agnesRoots = ['https://api.agnes-ai.cn', 'https://apihub.agnes-ai.cn', 'https://apihub.agnes-ai.com']
+
+const problem = (kind, message) => Object.assign(Error(message), { name: 'ServiceProblem', kind })
+const wait = (ms, signal) => new Promise((resolve, reject) => {
+  signal?.throwIfAborted()
+  const stop = () => { clearTimeout(id); reject(signal.reason) }
+  const id = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve() }, ms)
+  signal?.addEventListener('abort', stop, { once: true })
+})
+
+// What went wrong, in words that say what to do. Both services answer in two shapes.
+function explain(service, status, text) {
+  let said = null
+  try { said = JSON.parse(text) } catch { /* a page of a gateway */ }
+  const inner = said?.error && typeof said.error === 'object' ? said.error : said?.output?.code ? said.output : said || {}
+  const word = (x) => typeof x === 'string' || typeof x === 'number' ? String(x) : ''
+  const code = word(inner.code || said?.code), message = word(inner.message || said?.message || said?.error)
+  const name = services[service].name, both = code + ' ' + message
+  const is = (pattern) => pattern.test(both)
+  const rows = service === 'bailian' ? [
+    [is(/not authorized|workspace|endpoint\.accessdenied/i), 'key', 'API Host 和密钥不是一对。请在百炼控制台创建密钥后，从同一个窗口里重新复制这两项。'],
+    [is(/invalid.?api.?key|incorrect api key/i) || status === 401, 'key', '密钥不对。请在百炼控制台重新复制，用华北2（北京）地域的普通密钥，以 sk- 开头。'],
+    [is(/unpurchased/i), 'setup', '这个账号还没有开通百炼，或没有完成实名认证。请先打开百炼控制台完成，再回来重试。'],
+    [is(/not activated/i), 'setup', '账号里还没有开通需要的模型，请在百炼的模型广场开通后再试。'],
+    [is(/arrearage/i), 'balance', '阿里云账户余额不足，请充值后再试。'],
+    [is(/freetieronly/i), 'balance', '免费额度已用完，而且开启了“免费额度用完即停”。要继续请在百炼控制台关闭它，之后按用量付费。'],
+    [is(/budgetlimit/i), 'balance', '已达到你在百炼设置的预算上限。'],
+    [is(/data.?inspection.?failed/i), 'content', '阿里云的内容审核没有通过，请修改文字或换一份素材。'],
+    [is(/throttling|limit_|insufficient_quota/i) || status === 429, 'busy', '百炼现在请求太多，请稍后再试。'],
+    [is(/^audio\./i) || status === 430, 'sample', '这段录音不能用来提取声音。请换一段 10 至 20 秒、只有一个人说话、没有音乐的录音。'],
+    [is(/access.?denied/i) || status === 403, 'setup', '这个密钥没有权限使用需要的模型，请在百炼控制台把密钥的权限改为全部。'],
+    [is(/model.?not.?(found|exist)/i) || status === 404, 'model', '百炼没有找到需要的模型，可能已经更换。请更新 ArtIP 后再试。'],
+  ] : [
+    [is(/que(ue|ry) is full|video_queue_full/i), 'busy', 'Agnes 的免费队列现在是满的，没有创建任务，请稍后再试。'],
+    [is(/insufficient_user_quota/i) || status === 402, 'balance', 'Agnes 账户的额度不足。'],
+    [is(/content_|sensitive|moderation|inappropriate/i) || status === 451, 'content', 'Agnes 的内容审核没有通过，请修改文字或换一份素材。'],
+    [is(/token status is unavailable/i) || status === 401, 'key', '密钥不对，或者已经删除。请在 Agnes 控制台重新复制。'],
+    [is(/unusual activity/i), 'balance', 'Agnes 限制了这个账户，请到 Agnes 控制台查看原因。'],
+    [status === 429, 'busy', 'Agnes 现在请求太多，请稍后再试。'],
+    [status === 403, 'setup', '这个密钥没有权限使用需要的模型。'],
+  ]
+  const row = rows.find(([hit]) => hit)
+  if (row) return problem(row[1], row[2])
+  return problem(status >= 500 ? 'busy' : 'refused', name + (status >= 500 ? '暂时出错，请稍后再试。' : '没有接受这次请求。') + (message ? '（' + message.slice(0, 160) + '）' : ''))
+}
+
+// One request. A connection that breaks and a refusal by a gateway look the same to a page.
+async function call({ service, key }, url, { body, headers = {}, signal, seconds = 90, read = 'json' } = {}) {
+  const stop = new AbortController(), give = () => stop.abort(signal.reason)
+  signal?.throwIfAborted()
+  signal?.addEventListener('abort', give, { once: true })
+  const clock = setTimeout(() => stop.abort(), seconds * 1000)
+  try {
+    const res = await fetch(url, {
+      method: body ? 'POST' : 'GET', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: stop.signal,
+      headers: { Authorization: 'Bearer ' + key, 'Accept-Language': 'en', ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    })
+    if (!res.ok) throw explain(service, res.status, await res.text().catch(() => ''))
+    if (read === 'events') return await events(res, service)
+    if (read === 'blob') return await res.blob()
+    const text = await res.text()
+    let reply
+    try { reply = JSON.parse(text) } catch { throw problem('refused', services[service].name + '返回了无法识别的结果，请稍后再试。') }
+    if (reply.code && reply.message && !reply.output && !reply.data) throw explain(service, 400, text)
+    return reply
+  } catch (err) {
+    signal?.throwIfAborted()
+    if (err.name === 'ServiceProblem') throw err
+    throw problem('network', stop.signal.aborted ? services[service].name + '没有在限定时间内回应，请稍后再试。' : '连不上' + services[service].name + '，请检查网络后再试。')
+  } finally {
+    clearTimeout(clock)
+    signal?.removeEventListener('abort', give)
+  }
+}
+// A service that is busy is asked again a few times. Nothing was started, so nothing is paid twice.
+async function patient(run, signal, pauses = [3, 8, 20]) {
+  for (let n = 0; ; n++) {
+    try { return await run() } catch (err) {
+      if (err.kind !== 'busy' || n === pauses.length) throw err
+      await wait(pauses[n] * 1000, signal)
+    }
+  }
+}
+// Server-sent events: one JSON object after each "data:".
+async function events(res, service) {
+  const text = new TextDecoder(), list = [], reader = res.body.getReader()
+  let rest = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    rest += done ? '\n' : text.decode(value, { stream: true })
+    const lines = rest.split(/\r?\n/)
+    rest = lines.pop()
+    for (const line of lines) {
+      const data = /^data:\s?(\{.*)$/.exec(line)
+      if (!data) continue
+      const item = JSON.parse(data[1])
+      if (item.code && item.message && !item.output) throw explain(service, 400, data[1])
+      list.push(item)
+    }
+    if (done) break
+  }
+  if (!list.length && rest.trim().startsWith('{')) list.push(JSON.parse(rest))
+  return list
+}
+
+// Finds out for free whether a key works, and where. host is the address of an account of 百炼.
+export async function check(service, key, host = '', signal) {
+  key = key.trim()
+  if (!services[service].valid.test(key))
+    throw problem('key', service === 'bailian' && key.startsWith('sk-sp-') ? '这是订阅套餐的密钥，在这里不能用。请在百炼控制台创建普通的 API Key。' : '这不像是' + services[service].name + '的密钥，请重新复制。')
+  if (service === 'bailian') {
+    const name = bailianHost.exec(host)?.[1].toLowerCase()
+    if (!name || name === 'trial') throw problem('key', '请填写 API Host。它和密钥在同一个窗口里，以 llm- 开头，以 maas.aliyuncs.com 结尾。只支持华北2（北京）地域。')
+    const root = 'https://' + name + '.cn-beijing.maas.aliyuncs.com'
+    await call({ service, key }, root + '/compatible-mode/v1/models', { signal, seconds: 25 })
+    return { service, key, root }
+  }
+  let last
+  for (const root of agnesRoots) {
+    try {
+      await call({ service, key }, root + '/v1/models', { signal, seconds: 15 })
+      return { service, key, root }
+    } catch (err) {
+      signal?.throwIfAborted()
+      if (!last || last.kind === 'key') last = err
+    }
+  }
+  throw last
+}
+
+export const dataURL = (blob) => new Promise((resolve, reject) => {
+  const reader = new FileReader()
+  reader.onload = () => resolve(reader.result)
+  reader.onerror = () => reject(Error('无法读取文件。'))
+  reader.readAsDataURL(blob)
+})
+function bytes(base64) {
+  const raw = atob(base64), out = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
+  return out
+}
+
+// A text, or with a schema an object. Pictures are looked at in the order given.
+export async function ask(conn, { system, user, schema, pictures = [], think = false, signal }) {
+  const { service, root } = conn, own = service === 'bailian'
+  const content = pictures.length ? [...await Promise.all(pictures.map(async (x) => ({ type: 'image_url', image_url: { url: await dataURL(x) } }))), { type: 'text', text: user }] : user
+  const body = {
+    model: models[service][think || pictures.length && schema ? 'think' : 'quick'], // the quick one of 百炼 keeps to no form when it looks at pictures
+    messages: [{ role: 'system', content: system + (schema && !own ? '\n只返回一个 JSON 对象，格式：' + JSON.stringify(schema) : '') }, { role: 'user', content }],
+    ...(own ? { enable_thinking: false } : {}),
+    ...(schema ? { response_format: own ? { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema } } : { type: 'json_object' } } : {}),
+  }
+  const reply = await patient(() => call(conn, root + (own ? '/compatible-mode' : '') + '/v1/chat/completions', { body, signal, seconds: 200 }), signal)
+  const choice = reply.choices?.[0], text = choice?.message?.content
+  if (typeof text !== 'string' || !text.trim() || choice.finish_reason === 'length') throw problem('refused', services[service].name + '没有给出完整的结果，请再试一次。')
+  if (!schema) return text.trim()
+  try { return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) }
+  catch { throw problem('refused', services[service].name + '没有给出可用的结果，请再试一次。') }
+}
+
+// A picture from words, or a changed one when pictures are given.
+export async function draw(conn, { words, pictures = [], shape = '9:16', signal }) {
+  const { service, root } = conn, given = await Promise.all(pictures.map(dataURL))
+  let made
+  if (service === 'bailian') {
+    const reply = await patient(() => call(conn, root + '/api/v1/services/aigc/multimodal-generation/generation', { signal, seconds: 400, body: {
+      model: models.bailian.picture, input: { messages: [{ role: 'user', content: [...given.map((image) => ({ image })), { text: words }] }] },
+      parameters: { response_format: 'b64_json', size: { '9:16': '1080*1920', '16:9': '1920*1080', '1:1': '1328*1328' }[shape], n: 1, watermark: false },
+    } }), signal)
+    made = reply.output?.choices?.[0]?.message?.content?.find((x) => x.image)?.image
+  } else {
+    const reply = await patient(() => call(conn, root + '/v1/images/generations', { signal, seconds: 300, body: {
+      model: models.agnes.picture, prompt: words, size: '2K', ratio: shape, // 1K is smaller than a film of 1080P
+      ...(given.length ? { extra_body: { image: given, response_format: 'b64_json' } } : { return_base64: true }),
+    } }), signal, [10, 30, 60])
+    made = reply.data?.[0]?.b64_json
+  }
+  const base64 = made?.replace(/^data:[^,]*,/, '')
+  if (!base64) throw problem('refused', services[service].name + '没有返回图片，请再试一次。')
+  return new Blob([bytes(base64)], { type: 'image/png' })
+}
+
+// Files for the models of 百炼 lie in its own store for two days.
+async function upload(conn, blob, name, use, signal) {
+  const { data } = await call(conn, conn.root + '/api/v1/uploads?action=getPolicy&model=' + encodeURIComponent(use), { signal, seconds: 30 })
+  if (!data?.upload_host) throw problem('refused', '百炼没有给出上传地址，请稍后再试。')
+  if (blob.size > (data.max_file_size_mb || 100) * 1048576) throw problem('refused', '文件太大，百炼不接受。')
+  const form = new FormData(), key = data.upload_dir + '/' + crypto.randomUUID() + name
+  for (const [field, value] of [['OSSAccessKeyId', data.oss_access_key_id], ['Signature', data.signature], ['policy', data.policy], ['x-oss-object-acl', data.x_oss_object_acl],
+    ['x-oss-forbid-overwrite', data.x_oss_forbid_overwrite], ['key', key], ['success_action_status', '200'], ['file', blob]]) form.append(field, value)
+  const res = await fetch(data.upload_host, { method: 'POST', body: form, credentials: 'omit', referrerPolicy: 'no-referrer', signal }).catch(() => {
+    signal?.throwIfAborted()
+    throw problem('network', '上传中断，请检查网络后再试。')
+  })
+  if (!res.ok) throw problem('refused', '上传没有完成，请再试一次。')
+  return 'oss://' + key
+}
+
+// A voice of its own from 10 to 20 seconds of speech. It stays in the account of the person.
+export async function cloneVoice(conn, sample, signal) {
+  const ask = (input) => patient(() => call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input }, signal, seconds: 120 }), signal)
+  const made = await ask({ action: 'create_voice', target_model: models.bailian.voice, prefix: 'artip', audio: await dataURL(sample), language_hints: ['zh'], max_prompt_audio_length: 20, enable_preprocess: true })
+  const id = made.output?.voice_id
+  if (!id) throw problem('refused', '百炼没有提取出声音，请再试一次。')
+  for (let n = 0; n < 60; n++) {
+    const { output } = await ask({ action: 'query_voice', voice_id: id })
+    if (output?.status === 'OK') return id
+    if (output?.status !== 'DEPLOYING') throw problem('sample', '这段录音没有通过审核或不够清楚，请换一段只有一个人说话、没有音乐的录音。')
+    await wait(1500, signal)
+  }
+  throw problem('busy', '百炼还在处理这段录音，请过一会儿再试。')
+}
+export async function voices(conn, signal) {
+  const { output } = await call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'list_voice', prefix: 'artip', page_size: 100, page_index: 0 } }, signal })
+  return (output?.voice_list || []).map((x) => x.voice_id).filter((x) => typeof x === 'string')
+}
+export const dropVoice = (conn, id, signal) =>
+  call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'delete_voice', voice_id: id } }, signal })
+
+// Speaks a text. Returns the sound, the address where the service keeps it for a day, and when
+// each word is heard.
+export async function speak(conn, { voice, text, mood = '', signal }) {
+  const list = await patient(() => call(conn, conn.root + '/api/v1/services/audio/tts/SpeechSynthesizer', { signal, seconds: 180, read: 'events', headers: { 'X-DashScope-SSE': 'enable' }, body: {
+    model: models.bailian.voice, input: { text, voice, format: 'mp3', sample_rate: 48000, language_hints: ['zh'], word_timestamp_enabled: true, enable_aigc_tag: true, ...(mood ? { instruction: mood } : {}) },
+  } }), signal)
+  const parts = [], words = new Map() // the list of words comes again with every event
+  let url = ''
+  for (const { output } of list) {
+    if (output?.audio?.data) parts.push(bytes(output.audio.data))
+    if (output?.audio?.url) url = output.audio.url.replace(/^http:/, 'https:')
+    for (const w of output?.sentence?.words || [])
+      if (typeof w.text === 'string' && Number.isFinite(w.begin_time)) words.set((output.sentence.index ?? 0) + ':' + (w.begin_index ?? words.size), { text: w.text, start: w.begin_time / 1000, end: (w.end_time ?? w.begin_time) / 1000 })
+  }
+  const sound = new Blob(parts, { type: 'audio/mpeg' })
+  if (sound.size < 1000) throw problem('refused', '百炼没有返回声音，请再试一次。')
+  return { sound, url, words: [...words.values()].sort((a, b) => a.start - b.start) }
+}
+
+// A picture that says what is heard. The clip begins with the picture as it is. The sound is
+// already there when the service has made it itself.
+export async function startTalk(conn, { picture, sound, url, seconds, words, size = '720P', signal }) {
+  const use = models.bailian.talk, face = await dataURL(picture), driving = url || await upload(conn, sound, '.mp3', use, signal)
+  const reply = await patient(() => call(conn, conn.root + '/api/v1/services/aigc/video-generation/video-synthesis', { signal, seconds: 120, headers: { 'X-DashScope-Async': 'enable', ...(url ? {} : { 'X-DashScope-OssResourceResolve': 'enable' }) }, body: {
+    model: use, input: { prompt: words, media: [{ type: 'first_frame', url: face }, { type: 'driving_audio', url: driving }] },
+    parameters: { resolution: size, duration: Math.min(15, Math.max(2, Math.ceil(seconds))), prompt_extend: false, watermark: false },
+  } }), signal)
+  return started(reply.output?.task_id, use)
+}
+const started = (id, use) => {
+  if (typeof id !== 'string' || !id) throw problem('refused', '没有收到任务编号。请先在服务商的控制台查看记录，再决定是否重新提交。')
+  return { id, model: use }
+}
+
+// A clip from words, or from words and a first picture.
+export async function startFilm(conn, { words, shape = '9:16', seconds = 10, size = '720P', picture, signal }) {
+  const use = models[conn.service].film, first = picture && await dataURL(picture)
+  if (conn.service === 'bailian') {
+    const reply = await patient(() => call(conn, conn.root + '/api/v1/services/aigc/video-generation/video-synthesis', { signal, seconds: 120, headers: { 'X-DashScope-Async': 'enable' }, body: {
+      model: use, input: { prompt: words, ...(first ? { media: [{ type: 'first_frame', url: first }] } : {}) },
+      parameters: { resolution: size, ratio: first ? 'adaptive' : shape, duration: seconds, audio: true, watermark: false },
+    } }), signal)
+    return started(reply.output?.task_id, use)
+  }
+  const reply = await call(conn, conn.root + '/v1/videos', { signal, seconds: 200, body: {
+    model: use, prompt: words, seconds: String(seconds), size: '720P', n: 1, ...(first ? { mode: 'keyframe', first_frame: first } : { mode: 'text', aspect_ratio: shape }),
+  } })
+  return started(reply.video_id || reply.task_id || reply.id, use)
+}
+
+// Where a clip stands: waiting, working (with a share when it is known), done (with an address) or failed.
+export async function filmState(conn, task, signal) {
+  if (conn.service === 'bailian') {
+    const { output = {} } = await call(conn, bailianTasks + encodeURIComponent(task.id), { signal, seconds: 30 })
+    if (output.task_status === 'SUCCEEDED') return { state: 'done', url: output.video_url || output.results?.video_url || '' }
+    if (output.task_status === 'PENDING') return { state: 'waiting' }
+    if (output.task_status === 'RUNNING') return { state: 'working' }
+    if (output.task_status === 'UNKNOWN') return { state: 'failed', reason: '这个任务已经超过 24 小时，百炼不再保留。' }
+    return { state: 'failed', reason: output.code ? explain('bailian', 400, JSON.stringify(output)).message : '百炼没有完成这段视频。' }
+  }
+  const old = '/agnesapi?video_id=' + encodeURIComponent(task.id) + '&model_name=' + encodeURIComponent(task.model), rest = '/v1/videos/' + encodeURIComponent(task.id)
+  for (const path of [old, rest]) {
+    let reply
+    try { reply = await call(conn, conn.root + path, { signal, seconds: 40 }) } catch (err) {
+      if (err.kind === 'refused') continue // this address does not know the task
+      throw err
+    }
+    const url = reply.url || reply.metadata?.url || '', said = typeof reply.error === 'string' ? reply.error : reply.error?.message
+    if (reply.status === 'completed') return { state: 'done', url }
+    if (reply.status === 'failed') return { state: 'failed', reason: 'Agnes 没有完成这段视频。' + (said ? '（' + String(said).slice(0, 160) + '）' : '') }
+    return { state: reply.status === 'queued' ? 'waiting' : 'working', share: Number(reply.progress) / 100 || 0 }
+  }
+  return { state: 'waiting' } // normal for the first minutes
+}
+
+// A file that ends in the middle of a part was cut on its way.
+export async function wholeMP4(blob) {
+  for (let at = 0; at < blob.size;) {
+    const head = new DataView(await blob.slice(at, at + 16).arrayBuffer())
+    if (head.byteLength < 8 || (!at && head.getUint32(4) !== 0x66747970)) return false
+    let size = head.getUint32(0)
+    if (!size) return true
+    if (size === 1 && head.byteLength === 16) size = Number(head.getBigUint64(8))
+    if (size < 8 || at + size > blob.size) return false
+    at += size
+    if (at === blob.size) return true
+  }
+  return false
+}
+// The finished clip. Agnes keeps its files where no page can read them, except perhaps by its
+// own route, so the address is given back when that fails.
+export async function fetchFilm(conn, task, url, signal) {
+  const take = async (run) => {
+    const blob = await run()
+    if (!await wholeMP4(blob)) throw problem('network', '视频没有完整传到，请再取一次。')
+    return new Blob([blob], { type: 'video/mp4' })
+  }
+  if (conn.service === 'agnes')
+    return take(() => call(conn, conn.root + '/v1/videos/' + encodeURIComponent(task.id) + '/content', { signal, seconds: 300, read: 'blob' }))
+  return take(async () => {
+    const res = await fetch(url.replace(/^http:/, 'https:'), { credentials: 'omit', referrerPolicy: 'no-referrer', signal }).catch(() => {
+      signal?.throwIfAborted()
+      throw problem('network', '取回视频时网络中断，请再取一次。')
+    })
+    if (!res.ok) throw problem('refused', '视频的地址已经失效。')
+    return res.blob()
+  })
+}
+
+// Speech to text in the shape that speech.js reads.
+export async function hear(conn, sound, signal) {
+  const list = await patient(async () => call(conn, conn.root + '/api/v1/services/aigc/multimodal-generation/generation', { signal, seconds: 180, read: 'events', headers: { 'X-DashScope-SSE': 'enable' }, body: {
+    model: models.bailian.hear, input: { messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: await dataURL(sound) } }] }] },
+    parameters: { format: 'wav', sample_rate: '16000', language_hints: ['zh'] },
+  } }), signal)
+  const heard = new Map()
+  for (const { output } of list) {
+    const s = output?.sentence // a later event corrects the earlier ones
+    if (typeof s?.text === 'string') heard.set(s.sentence_id ?? s.begin_time, s)
+  }
+  const rows = [...heard.values()].sort((a, b) => a.begin_time - b.begin_time)
+  const tokens = [], timestamps = []
+  for (const s of rows) for (const w of s.words || []) {
+    const letters = [...(w.text || '') + (w.punctuation || '')], long = (w.end_time - w.begin_time) / Math.max(1, letters.length)
+    letters.forEach((c, i) => { tokens.push(c); timestamps.push(+((w.begin_time + i * long) / 1000).toFixed(2)) })
+  }
+  const text = rows.map((s) => s.text).join('')
+  if (!text) throw problem('refused', '没有听清这段录音。')
+  return { text, tokens, timestamps }
+}

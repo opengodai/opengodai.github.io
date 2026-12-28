@@ -44,10 +44,20 @@ export async function markedMP4(blob) {
   finally { input.dispose() }
 }
 // Pictures a second in the first six seconds or so, as render() counts them.
-export async function frameRate(blob) {
+export async function frameRate(blob) { return (await filmFacts(blob)).fps }
+export async function filmFacts(blob) {
   const input = open(blob)
-  try { return (await (await input.getPrimaryVideoTrack()).computePacketStats(180)).averagePacketRate }
+  try { return await movieFacts(input) }
   finally { input.dispose() }
+}
+// Single pictures of a film at these shares of its length.
+export async function* stills(blob, shares) {
+  const input = open(blob)
+  try {
+    const track = await input.getPrimaryVideoTrack(), from = await track.getFirstTimestamp(), length = await track.computeDuration() - from
+    for await (const picture of new CanvasSink(track).canvasesAtTimestamps(shares.map((x) => from + x * length)))
+      if (picture) yield { time: picture.timestamp - from, canvas: picture.canvas }
+  } finally { input.dispose() }
 }
 
 // A film with an AI voice or caption has the provenance tag, too. This second
@@ -142,6 +152,95 @@ export async function markGenerated(blob, signal, native) {
     if (!finished) await output.cancel().catch(() => {})
     source.dispose()
     check?.dispose()
+  }
+}
+
+// What AI has made or changed says so in the picture itself. By GB 45438-2025, 5.4, the mark
+// stands in a corner from the first picture on, names AI and 生成 or 合成, and its letters are
+// at least 5 % of the shorter side high, which this size of the font gives.
+function drawMark(ctx, width, height, words) {
+  const size = Math.ceil(Math.min(width, height) * .06), pad = Math.round(size * .35), edge = Math.round(size * .5)
+  ctx.save()
+  ctx.font = 'bold ' + size + 'px sans-serif'
+  ctx.textAlign = 'left'
+  ctx.fillStyle = '#15131be6'
+  ctx.fillRect(edge, edge, ctx.measureText(words).width + 2 * pad, size + 2 * pad)
+  ctx.fillStyle = 'white'
+  ctx.fillText(words, edge + pad, edge + pad + Math.round(size * .87))
+  ctx.restore()
+}
+// The copy of a generated picture that leaves the page.
+export async function stampPicture(blob) {
+  const picture = await createImageBitmap(blob), canvas = document.createElement('canvas')
+  canvas.width = picture.width
+  canvas.height = picture.height
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(picture, 0, 0)
+  picture.close()
+  drawMark(ctx, canvas.width, canvas.height, 'AI 生成')
+  return markPNG(await new Promise((resolve) => canvas.toBlob(resolve, 'image/png')))
+}
+// The copy of a generated clip that leaves the page.
+export async function stampClip(blob, signal, update) {
+  return (await remake([blob], { signal, update, words: 'AI 生成' })).blob
+}
+// The clips of a long text become one film. Each begins with the same picture, so every second
+// one is shown a little nearer, as an editor cuts from one take of a person to the next.
+export async function joinClips(clips, signal) { return remake(clips, { signal, near: 1.12 }) }
+// Returns what markGenerated returns, and when each clip begins.
+async function remake(clips, { signal, near = 1, words, update = () => {} }) {
+  const inputs = clips.map(open), wrong = () => { throw Error(clips.length > 1 ? '几段视频不能接在一起，请重新生成。' : '无法读取这段视频，请重新取回。') }
+  let output, finished = false
+  try {
+    const facts = await Promise.all(inputs.map(movieFacts)), [{ width, height, sound: spoken }] = facts
+    if (facts.some((x) => x.width !== width || x.height !== height || x.sound !== spoken)) wrong()
+    const counts = facts.map((x) => Math.floor(x.seconds * fps + .01)), starts = counts.map((_, i) => counts.slice(0, i).reduce((n, x) => n + x, 0)), count = starts.at(-1) + counts.at(-1)
+    if (count > 60 * fps + 15) throw Error('接起来超过 60 秒，请缩短文案。')
+    const mix = spoken && new OfflineAudioContext(clips.length > 1 ? 1 : 2, count * aacRate / fps, aacRate)
+    if (mix) for (const [i, input] of inputs.entries()) {
+      const from = await (await input.getPrimaryVideoTrack()).getFirstTimestamp(), source = mix.createBufferSource()
+      source.buffer = await decodeSound(input, from, counts[i] / fps, signal, false)
+      source.connect(mix.destination)
+      source.start(starts[i] / fps)
+    }
+    const audio = mix && await encodeAAC(await mix.startRendering(), count, signal)
+    const canvas = document.createElement('canvas'), film = new CanvasSource(canvas, { codec: 'avc', bitrate: videoRate }), sound = new EncodedAudioPacketSource('aac')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d', { alpha: false })
+    ctx.imageSmoothingQuality = 'high'
+    output = new Output({ format: new Mp4OutputFormat({ metadataFormat: 'mdta' }), target: new BufferTarget() })
+    output.addVideoTrack(film, { frameRate: fps })
+    if (audio) output.addAudioTrack(sound)
+    const native = clips.length === 1 && (await generatedClip(clips[0]))?.native ||
+      width + ' × ' + height + ' · ' + fps + ' fps · ' + (count / fps).toFixed(1) + ' 秒 · ' + (spoken ? '有声' : '无声') + (clips.length > 1 ? '，由 ' + clips.length + ' 段接成' : '')
+    output.setMetadataTags({ raw: { AIGC: provenance(), 'ArtIP.generated': native } })
+    await output.start()
+    const draw = async () => {
+      for (const [i, input] of inputs.entries()) {
+        const track = await input.getPrimaryVideoTrack(), from = await track.getFirstTimestamp(), scale = i % 2 ? near : 1
+        let n = 0
+        for await (const picture of new CanvasSink(track, { poolSize: 2 }).canvasesAtTimestamps(Array.from({ length: counts[i] }, (_, k) => from + (k + .5) / fps))) {
+          signal.throwIfAborted()
+          if (!picture) wrong()
+          // Nearer to the face, which stands above the middle.
+          ctx.drawImage(picture.canvas, -(scale - 1) * width / 2, -(scale - 1) * height * .3, width * scale, height * scale)
+          if (words) drawMark(ctx, width, height, words)
+          await film.add((starts[i] + n++) / fps, 1 / fps)
+          update((starts[i] + n) / count)
+        }
+        if (n !== counts[i]) wrong()
+      }
+      film.close()
+    }
+    await Promise.all([draw(), audio && writeAAC(sound, audio, signal)])
+    await output.finalize()
+    finished = true
+    const blob = new Blob([output.target.buffer], { type: 'video/mp4' }), check = open(blob)
+    try { return { blob, ...await movieFacts(check), native, starts: starts.map((x) => x / fps) } } finally { check.dispose() }
+  } finally {
+    if (output && !finished) await output.cancel().catch(() => {})
+    for (const input of inputs) input.dispose()
   }
 }
 
@@ -1387,22 +1486,9 @@ export async function render({
         ctx.drawImage(picture, (width - w) / 2, (height - h) / 2, w, h)
         ctx.fillStyle = 'white'
         drawText(i / fps)
-        if (generated) {
-          ctx.save()
-          ctx.fillStyle = '#15131be6'
-          ctx.fillRect(26, 34, 338, 72)
-          ctx.textAlign = 'left'
-          ctx.font = 'bold 36px sans-serif'
-          ctx.fillStyle = 'white'
-          ctx.fillText(
-            visual.design
-              ? audio?.synthetic || (audio === visual && visual.talk) ? 'AI 生成合成 · ArtIP' : 'AI 生成画面 · ArtIP'
-              : audio?.synthetic ? 'AI 合成配音 · ArtIP' : 'AI 辅助创作 · ArtIP',
-            43,
-            82,
-          )
-          ctx.restore()
-        }
+        if (generated) drawMark(ctx, width, height, visual.design
+          ? audio?.synthetic || (audio === visual && visual.talk) ? 'AI 生成合成' : 'AI 生成画面'
+          : audio?.synthetic ? 'AI 合成配音' : '文案由 AI 生成')
         await vid.add(i / fps, 1 / fps)
         signal.throwIfAborted()
         update((i + 1) / count)
