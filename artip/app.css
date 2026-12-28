@@ -367,8 +367,14 @@ textarea {
   margin: 0 0 10px;
   font-size: 14px;
 }
-.styles input {
+.styles input,
+.styles select {
   margin: 0;
+}
+/* A list and a field for one's own words stand below each other, both beside the name. */
+.styles select + input {
+  grid-column: 2;
+  margin-top: 7px;
 }
 .rail {
   display: flex;
@@ -538,6 +544,11 @@ input[type='checkbox'] {
   color: var(--violet);
   padding: 10px;
   border-radius: 12px;
+}
+.notes {
+  margin: 6px 0 12px;
+  padding-left: 20px;
+  font-size: 14px;
 }
 #toast {
   position: fixed;

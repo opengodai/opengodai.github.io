@@ -43,6 +43,12 @@ export async function markedMP4(blob) {
   try { return await markedMovie(input) }
   finally { input.dispose() }
 }
+// Pictures a second in the first six seconds or so, as render() counts them.
+export async function frameRate(blob) {
+  const input = open(blob)
+  try { return (await (await input.getPrimaryVideoTrack()).computePacketStats(180)).averagePacketRate }
+  finally { input.dispose() }
+}
 
 // A film with an AI voice or caption has the provenance tag, too. This second
 // value is only in clips whose picture was generated. It holds the size, frame
@@ -764,9 +770,11 @@ function aacTimeline(packets, length, channels) {
   const kept = []
   let pos = -skip, sourceBytes = 0, sourcePackets = 0
   for (const [i, entry] of packets.entries()) {
-    const p = entry.packet
+    const p = entry.packet, off = Math.round(p.timestamp * aacRate) - pos
+    // Safari counts anew from each block of sound that it is given, which puts its times off by
+    // less than one packet. The packets follow each other all the same, so they are counted.
     // One raw_data_block holds at most 6144 bits for each channel.
-    if (Math.round(p.timestamp * aacRate) !== pos ||
+    if (Math.abs(off) >= aacPacket ||
         Math.round(p.duration * aacRate) !== aacPacket ||
         !p.byteLength || p.byteLength > 768 * channels ||
         (i && entry.meta?.decoderConfig))
@@ -776,8 +784,9 @@ function aacTimeline(packets, length, channels) {
     if (pos < length) {
       // Shorten only the last packet's presentation. Keep its encoded
       // payload and the negative start that signals the encoder delay.
-      kept.push(pos + aacPacket > length
-        ? { ...entry, packet: p.clone({ duration: (length - pos) / aacRate }) } : entry)
+      const last = pos + aacPacket > length
+      kept.push(off || last ? { ...entry, packet: p.clone({ ...(off ? { timestamp: pos / aacRate } : {}),
+        ...(last ? { duration: (length - pos) / aacRate } : {}) }) } : entry)
       // A packet that ends by time zero holds only the encoder's priming.
       if (pos + aacPacket > 0) {
         sourceBytes += p.byteLength
@@ -859,7 +868,9 @@ function interleave(pcm, signal) {
   return samples
 }
 
-export async function extractWave(file, begin, length, signal, wave) {
+// With fit the range ends where the sound does: in a short film it may stop a little
+// before the last picture.
+export async function extractWave(file, begin, length, signal, wave, fit = false) {
   return readSound(file, signal, async input => {
     if (await markedMovie(input)) throw Error(markedTrack)
     signal.throwIfAborted()
@@ -867,8 +878,10 @@ export async function extractWave(file, begin, length, signal, wave) {
     if (!video) throw Error('缺少视频轨道')
     const range = await soundRange(input, signal)
     const offset = (await video.getFirstTimestamp()) + begin
-    if (offset + length > range.end + 0.05)
-      throw Error('声音比选择的范围短，请调整起点或时长')
+    if (offset + length > range.end + 0.05) {
+      if (!fit || range.end - offset < .1) throw Error('声音比选择的范围短，请调整起点或时长')
+      length = range.end - offset
+    }
     const pcm = await decodeSound(input, offset, length, signal, false, undefined, range)
     signal.throwIfAborted()
     return wave(interleave(pcm, signal), pcm.sampleRate, pcm.numberOfChannels)
@@ -1174,6 +1187,11 @@ function captions(text, ctx, width, seconds, sound, font, place) {
     })
   }
 }
+// Whether this browser can write the films of this app, with and without sound.
+export async function canExport() {
+  const size = { width: 1080, height: 1920, frameRate: fps, bitrate: videoRate }
+  return { video: await canEncodeVideo('avc', size), sound: !!(await aacMode(1)) }
+}
 export async function render({
   generated = false,
   visual,
@@ -1260,11 +1278,10 @@ export async function render({
         throw Error(
           '画面长 ' + duration.toFixed(2) + ' 秒，请缩短生成时长或更换画面。',
         )
-      const stats = await track.computePacketStats(180)
-      if (stats.averagePacketRate < 29.95)
-        throw Error(
-          '画面低于 30 fps，请使用 30 fps 或更高帧率的画面。',
-        )
+      // Phones often record 25 to 29 pictures a second. The film shows the one that is due
+      // at each of its own times, some of them twice, and says so.
+      const { averagePacketRate: rate } = await track.computePacketStats(180)
+      if (!visual.design && rate < 29.5) native = ' · 原片 ' + +rate.toFixed(1) + ' fps'
       const times = timeline
         ? timeline.flatMap((c) =>
             Array.from(

@@ -1,0 +1,16 @@
+{
+  "name": "ArtIP",
+  "short_name": "ArtIP",
+  "description": "用自己的形象和声音做短视频",
+  "id": "/artip/",
+  "start_url": "/artip/",
+  "scope": "/artip/",
+  "display": "standalone",
+  "lang": "zh-Hans",
+  "background_color": "#f8f8fb",
+  "theme_color": "#f8f8fb",
+  "icons": [
+    { "src": "/artip/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/artip/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

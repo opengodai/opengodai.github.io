@@ -9,12 +9,14 @@
     <meta name="theme-color" content="#f8f8fb" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; connect-src 'self' blob: https://gist.githubusercontent.com https://*.trycloudflare.com; base-uri 'none'; form-action 'none'; object-src 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; connect-src 'self' blob: https://gist.githubusercontent.com https://*.trycloudflare.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
     />
     <meta name="referrer" content="no-referrer" />
     <title>ArtIP · 本机视频创作</title>
     <link rel="stylesheet" href="/artip/app.css" />
     <link rel="icon" href="/artip/dove.png" />
+    <link rel="apple-touch-icon" href="/artip/icon-512.png" />
+    <link rel="manifest" href="/artip/app.webmanifest" />
     <script type="module" src="/artip/app.js"></script>
   </head>
   <body>
@@ -155,7 +157,7 @@
           <button id="rename" class="plain" hidden>编辑名称</button>
         </div>
 
-        <p class="tip" id="talkTip">动态数字人口播暂未开放。可继续管理本机素材、编辑文案和剪辑视频。</p>
+        <p class="tip" id="talkTip" role="status" hidden></p>
         <button class="quick" id="movieIP">
           <i data-icon="video"></i
           ><span
@@ -195,6 +197,7 @@
             管理 IP <i data-icon="next"></i>
           </button>
         </div>
+        <p id="support" class="riskNote" role="status" hidden></p>
         <div id="steps" aria-label="创作步骤">
           <button data-step="0">文案</button><button data-step="1">角色</button
           ><button data-step="2">镜头</button
@@ -436,18 +439,13 @@
               视频按设定时长从开头截取，录音不足时尾部留白。普通字幕的时间按音量估算，导入
               SRT 可按时间轴剪辑。
             </p>
-            <label class="consent"
-              ><input
-                type="checkbox"
-                id="renderRights"
-              />我已核对画面、录音、字幕和时长，确认拥有素材使用授权。</label
-            >
             <label class="consent"><input type="checkbox" id="previewFirst" />
               保存前试映成片，可核对画面、声音和字幕后返回修改。</label>
             <p id="editMode" class="tip" role="status"></p>
             <button class="primary" id="generate">
               <i data-icon="spark"></i>导出剪辑
             </button>
+            <p class="meta">导出表示你已核对画面、声音和字幕，并且有权使用这些素材。</p>
           </div>
         </div>
         <div class="flow">
@@ -499,6 +497,9 @@
           ><button id="update">
             <i data-icon="refresh"></i>版本更新<i data-icon="next"></i>
           </button>
+          <button id="install">
+            <i data-icon="plus"></i>添加到主屏幕<i data-icon="next"></i>
+          </button>
           <button id="connect">
             <i data-icon="spark"></i>创作工具与隐私<i
               data-icon="next"
@@ -512,8 +513,7 @@
           </button>
         </div>
         <p class="tip">
-          OpenGodAI 开发 ·
-          作品保存在本机。请在清理数据前备份。
+          OpenGodAI 开发 · 作品保存在这台设备的浏览器里。<span id="space"></span>
         </p>
       </section>
     </main>

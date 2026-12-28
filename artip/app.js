@@ -1,6 +1,6 @@
 import { policyHits, severe, provenance } from './policy.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.4.1',
+  version = '0.5.0',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -416,6 +416,13 @@ async function markedVoice(blob) {
 function clipFacts(clip) {
   return { native: clip.native, clipSeconds: clip.seconds, frame: clip.width + ' × ' + clip.height }
 }
+// A film has 30 pictures a second, footage from a phone often fewer. Told before the export.
+const rates = new Map()
+async function slowNote({ id, blob, design }) {
+  if (!rates.has(id)) rates.set(id, await import('/artip/render.js').then((x) => x.frameRate(blob)).catch(() => 0))
+  const rate = rates.get(id)
+  return rate && rate < 29.5 ? (design ? '这段 AI 画面' : '原片') + '是 ' + +rate.toFixed(1) + ' 帧/秒，成片是 30 帧/秒，会重复一部分画面补足，动作不会比原来更流畅。' : ''
+}
 // Whether a file shows a generated picture. For a clip the answer holds what the
 // model delivered. A picture is told by its name: the tag alone may come from a
 // frame of recorded footage with an AI voice.
@@ -697,8 +704,8 @@ async function toneSettings(source) {
     body.replaceChildren(
       el('p', 'copy', source.name),
       el('p', suspended ? 'riskNote' : 'tip', suspended
-        ? '本机已停用这段音色。重新允许后仍需逐次确认授权，旧配音不能再用于生成。'
-        : '每次使用都需要确认授权。停用后，不能再用这段录音合成音色，之前用它合成的配音也不能再生成作品。'),
+        ? '本机已停用这段音色。重新允许后，之前用它合成的配音仍不能再用于生成。'
+        : '停用后，不能再用这段录音合成音色，之前用它合成的配音也不能再生成作品。'),
       el('p', 'meta', '适用于本机所有角色中内容完全相同的录音。改名、删除或从备份恢复不会重置。重新录制或转码的文件无法识别。'),
       el('p', 'meta', '原声剪辑、已存文件和作品仍保留。设置仅存于当前应用或网站，不随备份迁移，清空全部数据后失效。'),
     )
@@ -718,7 +725,7 @@ async function toneSettings(source) {
           if (key !== token) return
           close()
           draw()
-          toast(suspended ? '已允许重新配音，每次仍需确认授权' : '这段音色已在本机停用')
+          toast(suspended ? '已允许重新配音' : '这段音色已在本机停用')
         } catch (err) {
           if (key === token) throw err
         }
@@ -1418,7 +1425,6 @@ function creation() {
   fields.forEach((k) => ($(k).value = d[k]))
   checkpoints(d)
   $('count').textContent = d.script.length + ' / 2000'
-  $('renderRights').checked = false
 }
 for (const k of fields)
   $(k).oninput = () => {
@@ -1426,8 +1432,6 @@ for (const k of fields)
     if (k === 'orientation') delete draft().shapes // chosen by hand, so it stays
     draft()[k] = $(k).value
     checkpoints(draft())
-    $('renderRights').checked = false
-
     if (k === 'reference' || k === 'speaker') creation()
   }
 $('rolePicker').onchange = () => {
@@ -1664,7 +1668,6 @@ async function generate() {
     +d.seconds > 60
   )
     throw Error('时长应为 1 至 60 秒的整数')
-  if (!$('renderRights').checked) throw Error('请核对内容并确认授权')
   const issue = voiceIssue(d, audio)
   if (issue) throw Error(issue)
   const progress = el('progress'),
@@ -1689,7 +1692,7 @@ async function generate() {
   const approval = {
     owner: current(),
     inputs, reference, signal: signal.signal,
-    valid: () => ownsEditor() && $('renderRights').checked && renderSnapshot(original) === approved,
+    valid: () => ownsEditor() && renderSnapshot(original) === approved,
   }
   const verify = async () => {
     await verifyApproval(approval)
@@ -2716,7 +2719,7 @@ function movieForm(file, item) {
         begin < 0 || len < .1 || len > 60 || begin + len > m.duration + .002)
       throw Error('请检查原声起点和时长')
     const { extractWave } = await import('/artip/render.js')
-    const decode = (at, span) => extractWave(file, at, span, signal, wave)
+    const decode = (at, span) => extractWave(file, at, span, signal, wave, automatic)
     let hint = ''
     if (automatic && m.duration >= 4) {
       const span = Math.min(45, Math.floor(m.duration * 10) / 10)
@@ -2740,7 +2743,11 @@ function movieForm(file, item) {
     }
     const blob = await decode(begin, len)
     const levels = await originalSpectrum(blob)
+    const head = new DataView(await blob.slice(0, 44).arrayBuffer())
     if (key !== token || signal.aborted || id !== revision) return
+    // The sound may have ended before the range did.
+    const got = Math.floor(100 * head.getUint32(40, true) / head.getUint32(28, true)) / 100
+    if (automatic && got < len - .01) seconds.value = String(len = got)
     autoAudio = { blob, begin, len }
     audioURL = URL.createObjectURL(blob)
     listen.replaceChildren(el('small', '', hint + '原声试听 · ' + begin + ' 秒起 · ' + len + ' 秒' +
@@ -2989,7 +2996,6 @@ function writeText(value, rememberOld = true) {
   if (rememberOld && value !== d.script) remember(d)
   d.script = value
   $('script').value = value
-  $('renderRights').checked = false
   checkpoints(d)
 }
 function checkSheet(after) {
@@ -3535,7 +3541,6 @@ function runRender() {
   if (!d.script.trim() && !(d.font === 'off' && film && d.speaker === (dumb ? 'mute' : 'original')))
     throw Error('请填写文案，或选择' + (dumb ? '无声' : '原视频声音') + '并关闭字幕。')
   if (!get(d.visual)) throw Error('请先选择形象或视频')
-  if (!$('renderRights').checked) throw Error('请核对内容并确认授权')
   const issue = voiceIssue(d, get(d.speaker))
   if (issue) throw Error(issue)
   checkCut(d)
@@ -3944,6 +3949,7 @@ function setStage(n, scroll = true) {
     if (v.kind === 'video' && d.speaker !== 'original')
       clip.defaultMuted = clip.muted = true
     $('recap').append(el('p', 'meta', (v.design ? 'AI 生成的画面' : '原素材核对') + '，未应用剪辑、字幕或混音。'), clip)
+    if (v.kind === 'video') slowNote(v).then((note) => { if (note && clip.isConnected) clip.after(el('p', 'tip', note)) })
     if (issue) $('recap').append(el('p', 'riskNote', issue))
     else if (audio?.kind === 'voice' && audio.role === active)
       $('recap').append(el('small', 'meta', '所选音轨 · 单独试听'), media('voice', src(audio)))
@@ -4006,18 +4012,23 @@ function legal() {
   )
 }
 $('legal').onclick = $('privacyLink').onclick = legal
-function releaseNotice() {
-  return el(
-    'p',
-    'tip',
-    '安卓 0.4.0 和教程已撤下。动态数字人口播尚未通过画面和声音验收。请勿分发旧版。',
-  )
+// What was agreed to once is not asked again: the use of a role's face and voice, and
+// each service that something is sent to. A new role or service is a new question.
+const agreed = (key) => {
+  try { return !!key && localStorage.getItem('artip-agreed-' + key) !== null } catch { return false }
 }
-function consent(text) {
+function consent(text, key) {
   const box = el('input')
   box.type = 'checkbox'
-  return { box, node: el('label', 'consent', box, text) }
+  const node = el('label', 'consent', box, text)
+  const reset = () => { box.checked = node.hidden = agreed(key) }
+  box.onchange = () => {
+    if (box.checked && key) try { localStorage.setItem('artip-agreed-' + key, '1') } catch { /* asked again */ }
+  }
+  reset()
+  return { box, node, reset }
 }
+const likeness = (role = active) => 'likeness-' + role
 async function request(data, signal) {
   const helper = assistant(), local = helper === 'Claude'
   if (!helper || data.consent !== true) throw Error('本次请求未获授权，未发送文案。')
@@ -4096,7 +4107,7 @@ function aiSheet(mode) {
   input.value = d.script
   const granted = consent('本人已成年，同意将上方文字、时长和下列镜头提示' + (helper === 'Claude'
     ? '发送给 Claude（Anthropic）处理本次请求，占用本机登录的 Claude 账户用量。'
-    : '经 OpenGodAI 网关发送给 DeepSeek 处理本次请求。'))
+    : '经 OpenGodAI 网关发送给 DeepSeek 处理本次请求。'), 'text-' + helper)
   const notes = directions(d), owner = active, snapshot = renderSnapshot(d)
   const page = tab, step = stage
   const currentView = (id) => id === token && owner === active && tab === page && stage === step
@@ -4110,7 +4121,6 @@ function aiSheet(mode) {
       controller?.abort()
     }
   }
-  input.oninput = () => { granted.box.checked = false }
   const terms = button('查看隐私协议', legal)
   const key = show(
     modeNames[mode],
@@ -4203,7 +4213,6 @@ function aiSheet(mode) {
                     throw Error('请精简至 1000 字以内')
                   d.director = result.value
                   $('director').value = d.director
-                  $('renderRights').checked = false
                 } else writeText(result.value)
                 d.ai = true
                 close()
@@ -4230,7 +4239,6 @@ function aiSheet(mode) {
         )
       } finally {
         input.readOnly = granted.box.disabled = terms.disabled = false
-        granted.box.checked = false
         submit.textContent = '确认并请求 ' + helper
       }
     },
@@ -4241,6 +4249,7 @@ function aiSheet(mode) {
 // The studio process decides the provider. Until it answers, no model is named
 // and the Agnes entries stay hidden.
 let studio = null
+let studioLost = false, asking // no answer, and the next look for one
 if (cloudAvailable) {
   $('inspire').onclick = () => aiSheet('write')
   document.querySelectorAll('[data-mode]').forEach((b) => {
@@ -4271,25 +4280,42 @@ if (imageStudioAvailable) {
   on($('imageStudio'), () => withStudio(() => withRole(imageSheet)))
   on($('videoStudio'), () => withStudio(() => withRole(videoSheet)))
   on($('talkStudio'), () => withStudio(() => withRole(talkSheet)))
-  // The way to one's own Mac may be interrupted just now. Its entries appear once it is back.
-  const connect = () => readStudio().catch(() => { if (remoteStudio) setTimeout(connect, 15000) })
+  if (remoteStudio) $('talkStudio').hidden = $('videoStudio').hidden = false // also while the Mac sleeps
   connect()
+}
+// The way to one's own Mac may be interrupted: it sleeps with the lid closed. The page says
+// so and keeps asking.
+async function connect() {
+  clearTimeout(asking)
+  try { await readStudio() } catch { lostStudio() }
+}
+function lostStudio() {
+  studioLost = true
+  $('talkTip').hidden = false
+  $('talkTip').replaceChildren(remoteStudio ? '连不上你的 Mac。它可能合上了盖子、正在睡眠或没有联网，AI 功能暂时用不了，其他功能不受影响。Mac 醒来后会自动接通。'
+    : '本机工作室没有回应，AI 功能暂时用不了。请检查它是否仍在运行。', button('现在重试', connect))
+  clearTimeout(asking)
+  if (remoteStudio) asking = setTimeout(connect, 15000)
 }
 async function readStudio() {
   const res = await fetch('/artip/api/studio', { credentials: 'omit', redirect: 'error', cache: 'no-store' })
   if (!res.ok) throw Error()
   studio = await res.json()
+  studioLost = false
   labelStudio()
 }
 // The process may have been restarted with another provider since the page was
 // opened. Nothing is sent to a provider that the page has not named yet.
 async function withStudio(open) {
-  const named = studio?.provider, claude = studio?.claude, local = !!studio?.localVideo
+  const known = studio, named = studio?.provider, claude = studio?.claude, local = !!studio?.localVideo
   try {
     await readStudio()
   } catch {
-    throw Error('无法确认本机工作室使用的 AI 服务，请检查它是否仍在运行。')
+    lostStudio()
+    throw Error(remoteStudio ? '连不上你的 Mac。它可能合上了盖子、正在睡眠或没有联网，请唤醒后再试。'
+      : '本机工作室没有回应，请检查它是否仍在运行。')
   }
+  if (!known) return open() // what opens now names the service itself
   if (claude && !studio.claude)
     throw Error('本机工作室不再接入 Claude，文案助手已关闭，剪辑要求改由 ' + studioName() + ' 解析。')
   if (studio.provider !== named || studio.claude !== claude || !!studio.localVideo !== local)
@@ -4318,7 +4344,7 @@ function labelStudio() {
   $('imageModel').textContent = (agnes ? agnesModel('image') : 'GPT-Image-2.6') + ' · 用文字生成图片'
   $('videoStudio').hidden = !agnes && !local
   $('talkStudio').hidden = !studio?.talk
-  $('talkTip').hidden = !!studio?.talk
+  $('talkTip').hidden = !studioLost
   if (agnes || local) $('videoModel').textContent = (local ? 'LTX-2.5' : agnesModel('video')) + ' · ' +
     (waiting ? waiting + ' 个任务待取回' : local ? '在这台 Mac 上生成' : '用文字生成视频')
   const terms = agnes ? '免费服务的内容可能用于改进其产品和模型，付费模型会扣除账户余额。' : '按 API 用量计费。'
@@ -4515,7 +4541,7 @@ function sceneSheet(fromDirector = false) {
   if (fromDirector) prompt.value = directionText(d)
   const status = el('p', 'tip')
   status.setAttribute('role', 'status')
-  const grant = consent('我已取得画面中人物的授权，同意将头部裁剪图、描述和生成图发送给 ' + studioName() + ' 处理。')
+  const grant = consent('我已取得画面中人物的授权，同意将头部裁剪图、描述和生成图发送给 ' + studioName() + ' 处理。', 'still-' + active + '-' + studioName())
   const asked = studioRequest('image')
   let photo, x, y, revision = 0, busy = false
   const paint = () => {
@@ -4542,7 +4568,6 @@ function sceneSheet(fromDirector = false) {
     const id = ++revision
     photo?.close()
     photo = null
-    grant.box.checked = false
     frame.width = 0
     crop.hidden = submit.disabled = true
     try {
@@ -4590,7 +4615,6 @@ function sceneSheet(fromDirector = false) {
       custom.panel.inert = value
       for (const field of [select, width, height, top, prompt, grant.box]) field.disabled = value
     }
-    grant.box.checked = false
     lock(true)
     body.querySelector('.error')?.remove()
     status.textContent = '正在生成，关闭后已发出的请求仍可能计费。'
@@ -4644,7 +4668,7 @@ function imageSheet() {
   prompt.placeholder = '例如，一只背着小邮包的水獭，水彩插画，浅色背景'
   const model = el('select')
   model.append(new Option('Sunburst · 细节刻画', 'sunburst'), new Option('Flare · 快速试稿', 'flare'))
-  const grant = consent('我同意将本次描述发送给 ' + studioName() + (agnes ? ' 生成一张图片。' : '，并使用 API 额度生成一张图片。'))
+  const grant = consent('我同意将描述发送给 ' + studioName() + (agnes ? ' 生成图片。' : '，并使用 API 额度生成图片。'), 'picture-' + studioName())
   const status = el('p', 'tip')
   status.setAttribute('role', 'status')
   const submit = button('生成并预览', async () => {
@@ -4654,7 +4678,6 @@ function imageSheet() {
     const variant = model.value
     const control = new AbortController()
     const task = captureScope(() => control.abort())
-    grant.box.checked = false
     prompt.disabled = model.disabled = grant.box.disabled = true
     body.querySelector('.error')?.remove()
     status.textContent = '正在生成…关闭将停止等待，已发出的请求仍可能计费。'
@@ -4687,8 +4710,6 @@ function imageSheet() {
       prompt.disabled = model.disabled = grant.box.disabled = false
     }
   }, 'primary')
-  const reset = () => { grant.box.checked = false }
-  prompt.oninput = model.onchange = reset
   const sheetKey = show('AI 生成形象',
     button('静态造型设计 · 从角色原片选帧', () => sceneSheet()),
     agnes ? el('p', 'meta', '模型 · ' + agnes) : el('label', '', 'GPT-Image-2.6', model),
@@ -4827,12 +4848,14 @@ function videoSheet() {
   const sizes = studio.sizes[model] || studio.sizes['']
   for (const name of sizes) size.add(new Option(name, name))
   size.value = sizes[0]
-  const terms = el('span'), grant = consent(terms), price = el('p', 'meta'), status = el('p', 'tip')
+  // A clip that costs money is confirmed each time, a free one once.
+  const terms = el('span'), free = sizes.every((name) => videoPrices[model]?.[name] === 0)
+  const grant = consent(terms, free && 'video-' + model), price = el('p', 'meta'), status = el('p', 'tip')
   status.setAttribute('role', 'status')
   const reset = () => {
     const rate = videoPrices[model]?.[size.value]
     videoPrompt = prompt.value
-    grant.box.checked = false
+    grant.reset()
     price.textContent = '模型 · ' + model + '。' + (rate === undefined ? '没有核对过它的价格，可能扣除账户余额，请先查看 Agnes 价目。'
       : (rate ? '按 2026 年 12 月 24 日官方标价，本次约 ' + (rate * seconds.value).toFixed(2) + ' 美元，'
         : '2026 年 12 月 24 日官方标价为限时免费，') + '实际费用以 Agnes 账单为准。')
@@ -4848,7 +4871,7 @@ function videoSheet() {
     if (!text || severe(text)) throw Error('请填写安全的画面描述。')
     if (!grant.box.checked) throw Error('请先确认本次生成。')
     const fields = [prompt, seconds, ratio, size, grant.box]
-    grant.box.checked = false
+    grant.reset()
     for (const field of fields) field.disabled = true
     body.querySelector('.error')?.remove()
     videoNotice = ''
@@ -4912,10 +4935,9 @@ function localVideoSheet(from) {
   ratio.append(new Option('竖屏 9∶16', '9:16'), new Option('横屏 16∶9', '16:9'))
   ratio.value = from?.aspect_ratio || (draft().orientation === 'landscape' ? '16:9' : '9:16')
   status.setAttribute('role', 'status')
-  const grant = claude && consent('我同意把描述发送给 Claude（Anthropic）改写，占用本机登录的 Claude 账户用量。')
+  const grant = claude && consent('我同意把描述发送给 Claude（Anthropic）改写，占用本机登录的 Claude 账户用量。', 'text-Claude')
   const reset = () => {
     videoPrompt = prompt.value
-    if (grant) grant.box.checked = false
     facts.textContent = 'LTX-2.5 · ' + size + ' · 免费。生成 ' + seconds.value + ' 秒的视频' + minutes(times[seconds.value]) + '，期间电脑会比较忙。'
   }
   prompt.oninput = seconds.onchange = ratio.onchange = reset
@@ -4929,7 +4951,6 @@ function localVideoSheet(from) {
     const data = wanted()
     if (!grant.box.checked) throw Error('请先确认把描述发送给 Claude。')
     const fields = [prompt, seconds, ratio, grant.box, plain]
-    grant.box.checked = false
     for (const field of fields) field.disabled = true
     status.textContent = 'Claude 正在改写，通常需要十几秒…'
     try {
@@ -5175,7 +5196,7 @@ function talkSheet() {
   size.value = talkWork?.size || 'medium'
   const line = Object.assign(el('textarea'), { maxLength: studio.talk.most, rows: 3, value: talkWork?.line || '',
     placeholder: '例如，大家好，欢迎来到我的小店，今天给大家介绍一款新茶' })
-  const grant = consent('画面里是我本人，或者我已得到对方同意，可以用这个形象和声音生成新的口播。')
+  const grant = consent('画面里是我本人，或者我已得到对方同意，可以用这个形象和声音生成新的口播。', likeness(owner))
   const count = el('p', 'meta'), status = el('p', 'tip'), result = el('div')
   status.setAttribute('role', 'status')
   let urls = []
@@ -5295,7 +5316,7 @@ function videoReview(task, original, smooth, problem) {
   const control = new AbortController(), { signal } = control
   let source = original && URL.createObjectURL(original.blob)
   clipSheet(task.talk ? '核对 AI 口播' : '核对 AI 视频', new File([clip.blob], name + '.mp4', { type: 'video/mp4' }), clip, [
-    ...(problem ? [el('p', 'riskNote', problem + '画面仍为 ' + +original.fps.toFixed(2) + ' fps，剪辑导出不接受，可以下载原始文件使用。')] : []),
+    ...(problem ? [el('p', 'riskNote', problem + '画面仍为 ' + +original.fps.toFixed(2) + ' fps，导出时会重复部分画面。可以重新取回并补帧，动作会更流畅。')] : []),
     ...(task.talk ? [el('p', 'tip', '画面和声音都由 AI 生成，不是真实拍摄。请打开声音完整看一遍，确认长相、声音和嘴形都合适，再保存。台词：' + task.talk)] : []),
     el('p', 'tip', (smooth
       ? '请完整播放后再保存，留意快速移动的部分。补出的画面由这台电脑根据前后画面推算，整段画面重新编码过' +
@@ -5356,8 +5377,8 @@ function clipSheet(title, file, clip, notes, saved = () => {}, talk = '', parts,
       if (key !== token) return
       close()
       draw()
-      if (talk && clip.fps >= 29.95 && useTalk(get(item.id), talk)) return
-      toast(clip.fps < 29.95 ? '已保存到素材库，但帧率不足，不能用于导出' : '已保存到素材库，可在创作页选为画面')
+      if (talk && useTalk(get(item.id), talk)) return
+      toast('已保存到素材库，可在创作页选为画面')
     }, 'primary'))
   cleanup = () => {
     control.abort()
@@ -5391,8 +5412,8 @@ async function importMovie(file) {
   // is only ever written into MP4 files.
   if (!file.type.startsWith('video/')) file = new File([file], file.name, { type: 'video/mp4' })
   withRole(() => clipSheet('导入 AI 视频', file, clip, [el('p', 'tip',
-    '这是 AI 生成的画面，不是真实拍摄。保存后不使用它自带的声音' + (clip.fps < 29.95
-      ? '。画面为 ' + +clip.fps.toFixed(2) + ' fps，剪辑导出不接受。' : '，用它导出的成片会带可见标识。'))]))
+    '这是 AI 生成的画面，不是真实拍摄。保存后不使用它自带的声音，用它导出的成片会带可见标识。' + (clip.fps < 29.5
+      ? '画面为 ' + +clip.fps.toFixed(2) + ' fps，导出时会重复部分画面。' : ''))]))
 }
 
 function connection() {
@@ -5405,7 +5426,7 @@ function connection() {
       'meta',
       androidApp
         ? '内置普通话识别、中文配音与授权音色提取。语音和视频在手机处理，不需要账号、网络或付费视频服务。初次使用需要约 430 MB 可用空间解包模型。'
-        : '网页支持录音和本地剪辑。照片将保持静态，导入视频保留原来的口型和动作。',
+        : '导入、录音、拍摄、剪辑、字幕和导出都在这台设备上完成，素材不会上传。照片不会动，导入的视频保留原来的口型和动作。',
     ),
   )
   show(
@@ -5425,7 +5446,6 @@ function connection() {
     ),
     button('隐私与用户协议', legal),
     button('开源组件与许可', licenses),
-    ...(!androidApp ? [releaseNotice()] : []),
   )
 }
 async function licenses() {
@@ -5662,8 +5682,7 @@ function voiceSheet(d, original, spoken) {
   if (drafts.get(active) !== d || d.cuts || original !== d.script || severe(text) || severe(spoken))
     throw Error('文案已变化，请重新检查。')
   const tone = el('select'),
-    consent = el('input')
-  consent.type = 'checkbox'
+    { box, node: rights, reset } = consent('确认这是本人或已明确授权合成的成年人声音，仅用于获准用途。', likeness())
   tone.id = 'voicePreset'
   if (androidApp) tone.add(new Option('普通话女声', ''))
   const voices = assets('voice').filter((v) => !v.synthetic)
@@ -5672,16 +5691,10 @@ function voiceSheet(d, original, spoken) {
   if (!androidApp && !voices.length)
     throw Error('请先在 IP 页从原视频提取 3 至 20 秒清晰的单人原声。')
   if (!androidApp && voices.some(v => v.id === d.speaker)) tone.value = d.speaker
-  const rights = el(
-    'label',
-    'consent',
-    consent,
-    '确认这是本人或已明确授权合成的成年人声音，仅用于获准用途。',
-  )
   const note = el('p', 'meta')
   function changed() {
-    consent.checked = false
-    rights.hidden = !tone.value
+    reset()
+    if (!tone.value) rights.hidden = true
     note.textContent = tone.value
       ? '使用 3 至 20 秒单人清晰录音，避开音乐和噪声。仅在本机临时提取音色。'
       : '可在 IP 页导入授权录音，或从视频提取 3 至 20 秒单人声音。'
@@ -5719,7 +5732,7 @@ function voiceSheet(d, original, spoken) {
     '生成试听',
     async () => {
       if (!job.valid()) return
-      if (tone.value && !consent.checked) throw Error('请先确认音色使用授权。')
+      if (tone.value && !box.checked) throw Error('请先确认音色使用授权。')
       const choice = !tone.value ? '' : voices.find((v) => v.id === tone.value)
       if (tone.value && !choice) throw Error('所选声音不可用。')
       if (choice && (text.length > 160 || spoken.length > 160))
@@ -5729,9 +5742,9 @@ function voiceSheet(d, original, spoken) {
       let reference = null
       const approval = (task) => ({
         owner, inputs: choice ? [choice] : [], reference, signal: task.signal,
-        valid: () => task.valid(choice, true) && (!choice || consent.checked && tone.value === choice.id),
+        valid: () => task.valid(choice, true) && (!choice || box.checked && tone.value === choice.id),
       })
-      tone.disabled = consent.disabled = true
+      tone.disabled = box.disabled = true
       status.textContent = androidApp ? '正在手机上生成语音…' : '正在本机识别原声、提取音色并朗读…'
       pace.disabled = true
       let reporting = true, unwatch
@@ -5941,7 +5954,7 @@ function voiceSheet(d, original, spoken) {
       } finally {
         unwatch?.()
         reporting = false
-        tone.disabled = consent.disabled = pace.disabled = false
+        tone.disabled = box.disabled = pace.disabled = false
       }
     },
     'primary',
@@ -6209,6 +6222,15 @@ function draw() {
     works()
     cloudList()
   }
+  if (tab === 'me') storage().catch(() => {})
+}
+// Some browsers empty the storage of a page that was not opened for a while. Safari does so
+// after seven days of use without a visit: https://webkit.org/tracking-prevention/
+async function storage() {
+  const kept = await navigator.storage?.persisted?.() || (records.length > 0 && await navigator.storage?.persist?.())
+  const { usage = 0 } = await navigator.storage?.estimate?.() || {}
+  $('space').textContent = '已用 ' + (usage / 1048576).toFixed(0) + ' MB。' + (kept ? '浏览器已同意长期保留这些数据。'
+    : '浏览器可能自动清理很久没有打开的网页数据，重要作品请下载，并定期备份。')
 }
 function go(next) {
   if (blocked) return
@@ -6259,16 +6281,51 @@ on($('refresh'), async () => {
   toast('已刷新本机作品')
 })
 on($('backup'), prepareBackup)
-$('update').onclick = () => {
-  show(
-    '版本更新',
-    el('p', '', 'ArtIP · ' + version),
-    el('p', 'meta', '请先保存草稿，重新载入将刷新当前页面。'),
-    releaseNotice(),
-    button('重新载入', () => location.reload(), 'primary'),
+// What is published now. The browser may still use files that it kept from an earlier visit.
+async function published() {
+  const res = await fetch('/artip/version.json?' + Date.now(), { credentials: 'omit', cache: 'no-store' })
+  if (!res.ok) throw Error()
+  const { version: name, date, notes } = await res.json()
+  if (![name, date].every((x) => typeof x === 'string') || !Array.isArray(notes)) throw Error()
+  return { name, date, notes: notes.map(String), newer: name !== version }
+}
+async function reload() {
+  await Promise.all(['app.js', 'app.css', 'render.js', 'speech.js', 'policy.js', 'mediabunny.js', 'index.html']
+    .map((name) => fetch('/artip/' + name, { cache: 'reload' }).catch(() => {})))
+  location.reload()
+}
+on($('update'), async () => {
+  const key = show('版本更新', el('p', '', '当前版本 ' + version), el('p', 'meta', '正在查看有没有新版本…'))
+  const now = await published().catch(() => null)
+  if (key !== token) return
+  body.replaceChildren(
+    el('p', '', '当前版本 ' + version),
+    el('p', 'tip', !now ? '没有查到最新版本，请检查网络后再试。' : now.newer ? '有新版本 ' + now.name + '（' + now.date + '）。更新前请先保存草稿，素材和作品不受影响。'
+      : '已经是最新版本（' + now.date + '）。'),
+    ...(now ? [el('b', '', now.name + ' 的变化'), el('ul', 'notes', ...now.notes.map((x) => el('li', '', x)))] : []),
+    button(now?.newer ? '更新到 ' + now.name : '重新载入', reload, 'primary'),
     button('开源组件与许可', licenses),
   )
-}
+})
+// On the home screen of a phone the page looks and starts like an app.
+let installer = null
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault()
+  installer = e
+})
+$('install').hidden = androidApp || matchMedia('(display-mode: standalone)').matches
+on($('install'), async () => {
+  if (installer) {
+    const ready = installer
+    installer = null
+    return ready.prompt()
+  }
+  const apple = /iPhone|iPad/.test(navigator.userAgent)
+  show('添加到主屏幕',
+    el('p', '', apple ? '在 Safari 里点分享按钮，再选“添加到主屏幕”。' : '点浏览器的菜单，再选“添加到主屏幕”或“安装”。微信里请先选择在浏览器中打开。'),
+    el('p', 'tip', apple ? '苹果设备上，主屏幕里的 ArtIP 和 Safari 里的素材是分开保存的。已经有素材时，请先导出备份，再到主屏幕打开的 ArtIP 里恢复。'
+      : '之后从主屏幕打开，和普通应用一样全屏使用。素材仍保存在这个浏览器里。'))
+})
 $('contact').onclick = () => {
   const a = el('a', 'primary', '写邮件')
   a.href = 'mailto:' + email
@@ -6290,12 +6347,25 @@ document.addEventListener('focusin', (e) => {
         e.target.scrollIntoView({ block: 'center' })
     }, 300)
 })
+// Said on arrival and not after the work is done: some browsers cannot write a film. The code
+// that is loaded for this answer is needed for the first import anyway.
+async function checkBrowser() {
+  const can = await import('/artip/render.js').then((x) => x.canExport()).catch(() => null)
+  if (!can || (can.video && can.sound)) return
+  $('support').hidden = false
+  $('support').textContent = (can.video ? '这个浏览器导出的视频没有声音（缺少 AAC 编码）。' : '这个浏览器不能导出视频（缺少 H.264 编码）。') +
+    (/MicroMessenger/i.test(navigator.userAgent) ? '请点右上角的菜单，选择在浏览器中打开。' : '请换用新版 Chrome 或 Edge，苹果设备请升级到 iOS 26 或 Safari 26 以上。')
+}
 // Do not seed withdrawn assets, even on a fresh installation.
 try {
   await dbOpen()
   await load()
   go('ip')
   markOldPictures().catch(() => {})
+  setTimeout(() => {
+    checkBrowser()
+    published().then((x) => { if (x.newer && !sheet.open) toast('有新版本 ' + x.name + '，在“我的”里点版本更新') }).catch(() => {})
+  }, 1500)
 } catch {
   blocked = true
   $('offline').hidden = false
