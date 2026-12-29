@@ -5,6 +5,7 @@
 // into that one question and nowhere else.
 import { ask, dataURL } from './services.js'
 import { suggest, moods } from './talk.js'
+import { unreadable } from './trouble.js'
 
 const platforms = [
   { name: '抖音', hosts: ['douyin.com', 'iesdouyin.com'], frame: 'phone',
@@ -153,7 +154,7 @@ async function fromPicture(file) {
   try {
     const bitmap = await createImageBitmap(file)
     try { return [await still(bitmap, bitmap.width, bitmap.height)] } finally { bitmap.close() }
-  } catch { throw Error('这张图片读不出来，请换成 JPG 或 PNG。') }
+  } catch { throw Error(unreadable('image', file.name)) }
 }
 // The file stays in this browser. Only pictures from its first minute are used.
 async function fromFilm(file, count) {

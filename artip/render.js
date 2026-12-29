@@ -1,4 +1,5 @@
-import { provenance } from './policy.js'
+import { provenance, fromAI, keptMark } from './policy.js'
+import { trouble, uneven } from './trouble.js'
 import {
   Input,
   BlobSource,
@@ -32,43 +33,33 @@ function nameRange(_, meta) {
   if (colours) colours.fullRange = false
 }
 
+// The hidden mark of a film or a sound. MP3 keeps it among the texts that somebody has named. The WAV files of
+// earlier versions of ArtIP have it in their comment.
 async function movieTag(input) {
-  return (await input.getMetadataTags()).raw?.AIGC
+  const { raw } = await input.getMetadataTags(), mark = raw?.AIGC ?? raw?.TXXX?.AIGC ?? /^\{"AIGC".*/s.exec(raw?.ICMT)?.[0]
+  return ArrayBuffer.isView(mark) ? utf8(mark) : mark
 }
-
-// Match the mdta tag written by render(). An AI-assisted movie may have a
-// recorded soundtrack, but its tag alone cannot establish the original voice.
-async function markedMovie(input) {
-  const tag = await movieTag(input)
-  if (typeof tag !== 'string') return false
-  try { return JSON.parse(tag)?.AIGC?.Label === '1' }
-  catch { return false }
-}
+// An AI-assisted movie may have a recorded soundtrack, but its mark alone cannot establish the original voice.
+const markedMovie = async (input) => fromAI(await movieTag(input))
 export async function markedMP4(blob) {
   const input = open(blob)
   try { return await markedMovie(input) }
   finally { input.dispose() }
 }
-// Pictures a second in the first six seconds or so, as render() counts them.
-export async function frameRate(blob) { return (await filmFacts(blob)).fps }
 export async function filmFacts(blob) {
   const input = open(blob)
   try { return await movieFacts(input) }
   finally { input.dispose() }
 }
-// Single pictures of a film at these shares of its length.
-// Whether a film carries the mark for what AI has made.
-export async function markedFilm(blob) {
-  const input = open(blob)
-  try { return !!(await markedMovie(input)) }
-  finally { input.dispose() }
-}
-export async function* stills(blob, shares) {
+// Single pictures of a film at these shares of its length, with the person in the room of scene if there is one.
+// d then holds the settings of the finished film, so that the person stands where the film shows them.
+export async function* stills(blob, shares, scene, d) {
   const input = open(blob)
   try {
     const track = await input.getPrimaryVideoTrack(), from = await track.getFirstTimestamp(), length = await track.computeDuration() - from
+    if (scene) await prepare(scene, track, moments(d.cuts, Math.round(+d.seconds * fps), from), true)
     for await (const picture of new CanvasSink(track).canvasesAtTimestamps(shares.map((x) => from + x * length)))
-      if (picture) yield { time: picture.timestamp - from, canvas: picture.canvas }
+      if (picture) yield { time: picture.timestamp - from, canvas: scene ? await scene.compose(picture.canvas, true) : picture.canvas }
   } finally { input.dispose() }
 }
 
@@ -96,8 +87,8 @@ async function movieFacts(input) {
 }
 // A clip from the studio's video service arrives without this app's tags. Copy
 // every encoded packet into an MP4 that carries them and read the copy back.
-// Nothing is decoded, so picture and sound stay exactly as generated. A valid
-// provenance tag of the service itself is kept. native is the description of
+// Nothing is decoded, so picture and sound stay exactly as generated. The mark
+// of the service itself is kept. native is the description of
 // the model's own output if this file was derived from it.
 export async function markGenerated(blob, signal, native) {
   const source = open(blob)
@@ -110,7 +101,7 @@ export async function markGenerated(blob, signal, native) {
     const video = await source.getPrimaryVideoTrack().catch(() => null)
     if (!video) throw Error('生成的文件不完整或缺少画面，未保存。')
     const before = await movieFacts(source)
-    const tag = await markedMovie(source) ? await movieTag(source) : provenance()
+    const tag = keptMark(await movieTag(source))
     const measured = [before.width + ' × ' + before.height, +before.fps.toFixed(2) + ' fps',
       before.seconds.toFixed(1) + ' 秒', before.sound ? '有声' : '无声'].join(' · ')
     native = typeof native === 'function' ? native(measured) : native || measured
@@ -170,7 +161,7 @@ export async function markGenerated(blob, signal, native) {
 // What AI has made or changed says so in the picture itself. By GB 45438-2025, 5.4, the mark
 // stands in a corner from the first picture on, names AI and 生成 or 合成, and its letters are
 // at least 5 % of the shorter side high, which this size of the font gives.
-function drawMark(ctx, width, height, words) {
+export function drawMark(ctx, width, height, words) {
   const size = Math.ceil(Math.min(width, height) * .06), pad = Math.round(size * .35), edge = Math.round(size * .5)
   ctx.save()
   ctx.font = 'bold ' + size + 'px sans-serif'
@@ -181,17 +172,18 @@ function drawMark(ctx, width, height, words) {
   ctx.fillText(words, edge + pad, edge + pad + Math.round(size * .87))
   ctx.restore()
 }
-// The copy of a generated picture that leaves the page.
-export async function stampPicture(blob) {
+async function redraw(blob, words) {
   const picture = await createImageBitmap(blob), canvas = document.createElement('canvas')
   canvas.width = picture.width
   canvas.height = picture.height
   const ctx = canvas.getContext('2d')
   ctx.drawImage(picture, 0, 0)
   picture.close()
-  drawMark(ctx, canvas.width, canvas.height, 'AI 生成')
-  return markPNG(await new Promise((resolve) => canvas.toBlob(resolve, 'image/png')))
+  if (words) drawMark(ctx, canvas.width, canvas.height, words)
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
 }
+// The copy of a generated picture that leaves the page.
+export async function stampPicture(blob) { return markPicture(await redraw(blob, 'AI 生成')) }
 // The copy of a generated clip that leaves the page.
 export async function stampClip(blob, signal, update) {
   return (await remake([blob], { signal, update, words: 'AI 生成' })).blob
@@ -226,7 +218,7 @@ async function remake(clips, { signal, near = 1, words, update = () => {} }) {
     if (audio) output.addAudioTrack(sound)
     const native = clips.length === 1 && (await generatedClip(clips[0]))?.native ||
       width + ' × ' + height + ' · ' + fps + ' fps · ' + (count / fps).toFixed(1) + ' 秒 · ' + (spoken ? '有声' : '无声') + (clips.length > 1 ? '，由 ' + clips.length + ' 段接成' : '')
-    output.setMetadataTags({ raw: { AIGC: provenance(), 'ArtIP.generated': native } })
+    output.setMetadataTags({ raw: { AIGC: clips.length === 1 ? keptMark(await movieTag(inputs[0])) : provenance(), 'ArtIP.generated': native } })
     await output.start()
     const draw = async () => {
       for (const [i, input] of inputs.entries()) {
@@ -256,8 +248,60 @@ async function remake(clips, { signal, near = 1, words, update = () => {} }) {
   }
 }
 
-// Store the attribution in the PNG itself so a download, reimport or legacy
-// backup retains it without depending on a mutable library or draft flag.
+const latin = (bytes) => new TextDecoder('latin1').decode(bytes), utf8 = (bytes) => new TextDecoder().decode(bytes)
+// The parts of a RIFF file, which WAV and WebP are. Samples and pixels are skipped by their length.
+async function* parts(blob) {
+  for (let at = 12, n = 0; n < 1000 && at + 8 <= blob.size; n++) {
+    const head = await blob.slice(at, at + 8).arrayBuffer(), size = new DataView(head).getUint32(4, true)
+    yield { name: latin(head.slice(0, 4)), data: blob.slice(at + 8, at + 8 + size) }
+    at += 8 + size + size % 2
+  }
+}
+// The hidden mark of a sound. WAV has a part of its own for it.
+export async function soundTag(blob) {
+  if (latin(await blob.slice(0, 4).arrayBuffer()) === 'RIFF')
+    for await (const { name, data } of parts(blob)) if (name === 'AIGC') return (await data.text()).replace(/\0+$/, '')
+  const input = open(blob)
+  try { return await movieTag(input) } catch { return } finally { input.dispose() } // left to the checks that every sound passes
+}
+export async function markedSound(blob) { return fromAI(await soundTag(blob)) }
+
+// The texts that a picture carries beside its pixels: the text chunks of a PNG, the segments of a JPEG for applications,
+// the parts XMP and EXIF of a WebP.
+async function* notes(blob) {
+  const take = async (at, n) => new Uint8Array(await blob.slice(at, at + Math.min(n, 1 << 20)).arrayBuffer())
+  const number = (bytes) => bytes.reduce((n, x) => n * 256 + x, 0), start = latin(await take(0, 12))
+  if (start.startsWith('PNG', 1)) for (let at = 8, n = 0, name, size; n < 4096 && name !== 'IEND' && at + 8 <= blob.size; n++, at += size + 12) {
+    const head = await take(at, 8)
+    name = latin(head.subarray(4))
+    size = number(head.subarray(0, 4))
+    if (['tEXt', 'iTXt', 'zTXt', 'eXIf'].includes(name)) yield readable(name, await take(at + 8, size))
+  }
+  else if (start.startsWith('\xff\xd8')) for (let at = 2, size; ; at += size + 2) {
+    const head = await take(at, 4)
+    if (head[0] !== 255 || head[1] === 0xda) break // the pixels begin
+    size = number(head.subarray(2))
+    if (head[1] === 0xe1) yield utf8(await take(at + 4, size - 2))
+  }
+  else if (/^RIFF[^]{4}WEBP/.test(start)) for await (const { name, data } of parts(blob)) if (['XMP ', 'EXIF'].includes(name)) yield data.text()
+}
+// An international text of a PNG may be compressed. The byte behind its name says so.
+async function readable(name, data) {
+  const end = data.indexOf(0)
+  if (name !== 'iTXt' || data[end + 1] !== 1) return utf8(data)
+  const from = data.indexOf(0, data.indexOf(0, end + 3) + 1) + 1
+  return new Response(new Blob([data.subarray(from)]).stream().pipeThrough(new DecompressionStream('deflate'))).text().catch(() => '')
+}
+// A property or an attribute of XMP, the comment of EXIF, or a text chunk of that name.
+const inPicture = /<(?:[\w.-]+:)?AIGC(?:\s[^>]*)?>([^]*?)<\/|\s(?!xmlns:)(?:[\w.-]+:)?AIGC\s*=\s*["']([^"']*)|(\{"AIGC"\s*:\s*\{[^{}]*\}\s*\})|^AIGC([^]*)/
+async function pictureTag(blob) {
+  for await (const text of notes(blob)) {
+    const found = inPicture.exec(text.replaceAll('\0', ''))
+    if (found) return found.slice(1).find((x) => x !== undefined).replaceAll('&quot;', '"').trim()
+  }
+}
+export async function markedPicture(blob) { return fromAI(await pictureTag(blob)) }
+
 function pngCRC(bytes) {
   let crc = 0xffffffff
   for (const byte of bytes) {
@@ -267,75 +311,29 @@ function pngCRC(bytes) {
   }
   return (crc ^ 0xffffffff) >>> 0
 }
-function invalidPNG() {
-  throw Error('PNG 结构或生成合成标识异常，请核对原片后重新提取。')
-}
-
-// Read chunk boundaries and a bounded metadata value. Leave pixel decoding
-// to the browser and skip IDAT by length, even if it contains the word AIGC.
-async function pngTag(blob, signal) {
-  const header = new DataView(await blob.slice(0, 8).arrayBuffer())
-  if (header.byteLength !== 8 || header.getUint32(0) !== 0x89504e47 ||
-      header.getUint32(4) !== 0x0d0a1a0a) return
-  let at = 8, tag, pixels = false
-  const ascii = new TextDecoder('latin1')
-  for (let i = 0; i < 4096 && at + 12 <= blob.size; i++) {
-    signal?.throwIfAborted()
-    const head = new Uint8Array(await blob.slice(at, at + 13).arrayBuffer())
-    const n = new DataView(head.buffer).getUint32(0)
-    const type = ascii.decode(head.subarray(4, 8))
-    const end = at + n + 12
-    if (n > 0x7fffffff || end > blob.size || (i === 0) !== (type === 'IHDR')) invalidPNG()
-    if (type === 'IHDR' && n !== 13) invalidPNG()
-    if (type === 'IDAT') pixels = true
-    if (type === 'IEND') {
-      if (!pixels || n || end !== blob.size || new DataView(head.buffer).getUint32(8) !== 0xae426082)
-        invalidPNG()
-      return tag
-    }
-    if (['iTXt', 'tEXt', 'zTXt'].includes(type) && n >= 4 &&
-        ascii.decode(head.subarray(8, 12)) === 'AIGC' && (n === 4 || head[12] === 0)) {
-      // ArtIP emits an uncompressed, language-neutral iTXt. Never inflate
-      // external metadata or discard an ambiguous source as a plain still.
-      if (tag !== undefined || n > 4096 || type === 'zTXt') invalidPNG()
-      const data = new Uint8Array(await blob.slice(at + 4, end).arrayBuffer())
-      const start = type === 'iTXt' ? 13 : 9
-      if (n + 4 <= start || data.subarray(8, start).some((v) => v !== 0) ||
-          pngCRC(data.subarray(0, n + 4)) !== new DataView(data.buffer).getUint32(n + 4))
-        invalidPNG()
-      try {
-        tag = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(start, n + 4))
-        if (JSON.parse(tag)?.AIGC?.Label !== '1') invalidPNG()
-      } catch { invalidPNG() }
-    }
-    at = end
-  }
-  invalidPNG()
-}
-export async function markedPNG(blob, signal) {
-  return (await pngTag(blob, signal)) !== undefined
+const xmp = (tag) => '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
+  '<rdf:Description rdf:about="" xmlns:TC260="http://www.tc260.org.cn/ns/AIGC/1.0/"><TC260:AIGC>' + tag + '</TC260:AIGC></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>'
+// Writes the mark into the picture itself, so that a download, a reimport or a backup retains it. It stands behind the
+// header, and every byte of the image data stays. A picture that has a mark keeps it.
+export async function markPicture(blob) {
+  if (await markedPicture(blob)) return blob
+  const head = new Uint8Array(await blob.slice(0, 6).arrayBuffer()), png = head[0] === 0x89, tag = provenance()
+  if (!png && head[0] !== 255) return markPicture(await redraw(blob)) // of another kind
+  const text = new TextEncoder().encode((png ? 'iTXtXML:com.adobe.xmp\0\0\0\0\0' : 'http://ns.adobe.com/xap/1.0/\0') + xmp(tag)), size = new DataView(new ArrayBuffer(8))
+  size.setUint32(0, png ? text.length - 4 : 0xffe10000 + text.length + 2)
+  size.setUint32(4, pngCRC(text))
+  const at = png ? 33 : head[3] === 0xe0 ? 4 + head[4] * 256 + head[5] : 2 // behind the segment that names a JPEG
+  const marked = new Blob([blob.slice(0, at), size.buffer.slice(0, 4), text, ...(png ? [size.buffer.slice(4)] : []), blob.slice(at)], { type: png ? 'image/png' : 'image/jpeg' })
+  if (await pictureTag(marked) !== tag) throw Error('没有写入 AI 生成标识，未保存。请再试一次。')
+  return marked
 }
 export async function framePNG(png, movie) {
-  return (await markedMP4(movie)) ? markPNG(png) : png
-}
-export async function markPNG(png) {
-  // A new local identifier avoids copying arbitrary third-party text into
-  // the still. Insert after IHDR, preserving every byte of the image data.
-  const tag = provenance()
-  const payload = new TextEncoder().encode('iTXtAIGC\0\0\0\0\0' + tag)
-  const chunk = new Uint8Array(payload.length + 8)
-  const view = new DataView(chunk.buffer)
-  view.setUint32(0, payload.length - 4)
-  chunk.set(payload, 4)
-  view.setUint32(payload.length + 4, pngCRC(payload))
-  const result = new Blob([png.slice(0, 33), chunk, png.slice(33)], { type: 'image/png' })
-  if (await pngTag(result) !== tag) invalidPNG()
-  return result
+  return (await markedMP4(movie)) ? markPicture(png) : png
 }
 const markedTrack = '视频带有生成合成标识，无法核对原声来源。请另选录音或使用无声画面。'
 
 // Only new masters from wave() have this exact layout. Bound reads to the
-// header and the trailing LIST/INFO/ICMT, never scan the PCM for a marker.
+// header and what stands behind the samples, never scan the PCM for a marker.
 async function verifyMasterTag(master, pcmBytes, tag) {
   const end = 44 + pcmBytes
   if (!(master instanceof Blob) || master.type !== 'audio/wav' ||
@@ -348,19 +346,7 @@ async function verifyMasterTag(master, pcmBytes, tag) {
       !magic.startsWith('data', 36) || header.getUint32(4, true) + 8 !== master.size ||
       header.getUint32(40, true) !== pcmBytes)
     throw Error('无损母带结构异常，未保存。')
-  if (tag === undefined && master.size === end) return
-  if (tag !== undefined && master.size >= end + 20) {
-    const tail = new Uint8Array(await master.slice(end).arrayBuffer())
-    const sizes = new DataView(tail.buffer)
-    const chunks = ascii.decode(tail.subarray(0, 16))
-    const expected = new TextEncoder().encode(tag + '\0')
-    if (chunks.startsWith('LIST') && chunks.startsWith('INFOICMT', 8) &&
-        sizes.getUint32(4, true) === tail.length - 8 &&
-        sizes.getUint32(16, true) === expected.length &&
-        tail.length === 20 + expected.length + expected.length % 2 &&
-        tail[tail.length - 1] === 0 && expected.every((byte, i) => tail[20 + i] === byte))
-      return
-  }
+  if (tag === undefined ? master.size === end : await soundTag(master) === tag) return
   throw Error('无损母带的生成合成标识与本次导出不符，未保存。')
 }
 
@@ -445,7 +431,7 @@ async function readSound(blob, signal, run) {
 }
 
 function discontinuity() {
-  throw Error('音轨时间不连续或采样不完整，请检查原文件。')
+  throw Error('这条音轨中间缺了一段，不能使用。请在剪辑软件里把文件重新导出一次再导入，或者换一条声音。')
 }
 
 // RFC 6716 section 3.1. Count samples from the Opus packet itself. A
@@ -482,8 +468,14 @@ async function packetClock(track, codec) {
   return { rate, samples: () => (head[1] & 4) ? 960 : 1024 }
 }
 
+// Clips that were joined without encoding them again leave a small gap or overlap in the sound, and
+// some recorders stamp their packets by the clock. Less than a picture apart changes nothing. Up to a
+// tenth of a second becomes silence. Where two packets overlap the later one counts. More is sound that is missing.
+const slack = 1 / 30, hole = .1
+// Every browser gives other times to what it decodes behind such a gap. So the samples are counted,
+// and this tells behind which of them the file moves the sound, and by how many in all.
 async function checkPacketClock(track, clock, from, until, signal, first) {
-  if (!clock) return
+  if (!clock) return []
   const { rate, samples } = clock
   const resolution = await track.getTimeResolution()
   if (!Number.isFinite(resolution) || resolution <= 0) discontinuity()
@@ -492,20 +484,21 @@ async function checkPacketClock(track, clock, from, until, signal, first) {
   // Read from the first physical packet when history reaches the beginning.
   const initial = from <= first ? await sink.getFirstPacket() : await sink.getPacket(from)
   if (!initial || !Number.isFinite(initial.timestamp)) discontinuity()
-  // WebM may round each timestamp to a millisecond. Measure against one
-  // fixed origin, so rounding cannot accumulate into a drift allowance.
-  const tolerance = resolution >= rate ? 0 : Math.ceil(rate / resolution)
-  let expected = 0
+  // Measured against one fixed origin, so that no rounding of a coarse clock can add up.
+  const steps = []
+  let expected = 0, moved = 0
   for await (const p of sink.packets(initial)) {
     signal.throwIfAborted()
     if (p.timestamp >= until) break
-    const pos = Math.round((p.timestamp - initial.timestamp) * rate)
-    if (!Number.isSafeInteger(pos) || Math.abs(pos - expected) > tolerance) discontinuity()
+    const apart = Math.round((p.timestamp - initial.timestamp) * rate) - expected - moved
+    if (!Number.isSafeInteger(apart) || Math.abs(apart) > hole * rate) discontinuity()
+    if (Math.abs(apart) > slack * rate) steps.push({ behind: expected, moved: moved += apart })
     expected += samples(p.data)
   }
   signal.throwIfAborted()
-  if (!expected || Math.round((until - initial.timestamp) * rate) > expected + tolerance)
+  if (!expected || Math.round((until - initial.timestamp) * rate) > expected + moved + hole * rate)
     discontinuity()
+  return steps
 }
 
 // Only trust gapless metadata from recognized, bounded layouts. Never trim
@@ -646,7 +639,7 @@ async function recordingEnd(input, blob, range, signal) {
 async function soundRange(input, signal, recording) {
   signal.throwIfAborted()
   const track = await input.getPrimaryAudioTrack()
-  if (!track) throw Error('没有可用的音轨，请明确选择无声或添加录音。')
+  if (!track) throw Error('这段素材里没有声音。请在“角色”里把声音改成无声，或另录一段。')
   const first = await track.getFirstTimestamp()
   const end = await track.computeDuration()
   const codec = await track.getCodec()
@@ -665,17 +658,18 @@ async function soundRange(input, signal, recording) {
 async function decodeSound(input, origin, seconds, signal, encode = true, cut, range) {
   const { track, first, start, end, codec, clock } = range ?? await soundRange(input, signal)
   signal.throwIfAborted()
-  // Movie audio stays on the video clock. Only the parts before or after
-  // the declared audio span may be padded, never a missing decoded packet.
+  // Movie audio stays on the video clock. Only the parts before or after the declared audio span and
+  // small gaps may be padded, never a missing decoded packet.
   if (origin === null) origin = start
   if (!Number.isFinite(origin) || !Number.isFinite(seconds) || seconds <= 0 ||
       origin >= end || origin + seconds <= start) discontinuity()
   const sink = new AudioBufferSink(track)
   // Decode codec history for a cut, without delivering it as a leading pause.
   const from = codec === 'aac' || codec === 'opus' ? Math.max(first, origin - .1) : origin
-  await checkPacketClock(track, clock, from, Math.min(end, origin + seconds), signal, first)
-  let sound, cursor, limit, sample
-  for await (const { timestamp, buffer } of sink.buffers(from, origin + seconds)) {
+  const steps = await checkPacketClock(track, clock, from, Math.min(end, origin + seconds), signal, first)
+  const early = -Math.min(0, ...steps.map((x) => x.moved)) / (clock?.rate || 1) // what overlaps comes later in the count
+  let sound, cursor, floor, limit, sample, head, count = 0, moved = 0
+  for await (const { timestamp, buffer } of sink.buffers(from, origin + seconds + early)) {
     signal.throwIfAborted()
     const { numberOfChannels, sampleRate, length } = buffer
     if (!sound) {
@@ -685,21 +679,26 @@ async function decodeSound(input, origin, seconds, signal, encode = true, cut, r
       const size = cut ? Math.round(cut.to * sampleRate / fps) - Math.round(offset)
         : Math.round(sampleRate * seconds)
       checkMix(size, sampleRate, numberOfChannels)
-      cursor = Math.max(0, sample(start))
+      head = sample(timestamp)
+      cursor = floor = Math.max(0, sample(start))
       limit = Math.min(size, sample(end))
-      if (!Number.isSafeInteger(cursor) || !Number.isSafeInteger(limit) || cursor >= limit)
+      if (![head, cursor, limit].every(Number.isSafeInteger) || cursor >= limit)
         discontinuity()
       sound = new AudioBuffer({ length: size, sampleRate, numberOfChannels })
     }
     if (sound.sampleRate !== sampleRate || sound.numberOfChannels !== numberOfChannels)
       throw Error('音轨中途变更了采样率或声道数，未保存。')
-    const pos = sample(timestamp)
-    if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(length) || length < 1 ||
-        !Number.isSafeInteger(pos + length)) discontinuity()
-    const left = Math.max(0, pos, sample(start))
-    const right = Math.min(limit, pos + length)
+    if (!Number.isSafeInteger(length) || length < 1) discontinuity()
+    if (clock) moved = Math.round((steps.findLast((x) => x.behind * sampleRate <= count * clock.rate)?.moved || 0) * sampleRate / clock.rate)
+    else {
+      const apart = sample(timestamp) - head - count - moved
+      if (!(Math.abs(apart) <= hole * sampleRate)) discontinuity()
+      if (Math.abs(apart) > slack * sampleRate) moved += apart
+    }
+    const pos = head + count + moved, left = Math.max(floor, pos), right = Math.min(limit, pos + length)
+    count += length
     if (right <= left) continue
-    if (left !== cursor) discontinuity()
+    if (left - cursor > hole * sampleRate) discontinuity()
     for (let c = 0; c < numberOfChannels; c++) {
       const data = buffer.getChannelData(c).subarray(left - pos, right - pos)
       if (data.length !== right - left) discontinuity()
@@ -710,7 +709,7 @@ async function decodeSound(input, origin, seconds, signal, encode = true, cut, r
     cursor = right
   }
   signal.throwIfAborted()
-  if (!sound || cursor !== limit) discontinuity()
+  if (!sound || limit - cursor > hole * sound.sampleRate) discontinuity()
   if (encode && !(await aacMode(sound.numberOfChannels))) throw Error(noAAC)
   return sound
 }
@@ -721,8 +720,8 @@ export async function soundForRecognition(item, signal) {
     const range = await soundRange(input, signal, visual ? null : item.blob)
     const origin = visual ? await visual.getFirstTimestamp() : range.start
     const length = (visual ? await visual.computeDuration() : range.end) - origin
-    if (!Number.isFinite(length) || length < 1 || length > 60.001)
-      throw Error('转写支持 1 至 60 秒的素材，请先截取需要的段落。')
+    if (!Number.isFinite(length) || length < 1 || length > 180.001)
+      throw Error('提取文案支持 1 秒至 3 分钟的素材。太长时，请先在手机相册里截短再导入。')
     return decodeSound(input, origin, length, signal, false, undefined, range)
   })
 }
@@ -972,11 +971,16 @@ function interleave(pcm, signal) {
   if (channels === 1) return pcm.getChannelData(0)
   const samples = new Float32Array(pcm.length * channels)
   for (let i = 0; i < channels; i++) {
-    signal.throwIfAborted()
+    signal?.throwIfAborted()
     const data = pcm.getChannelData(i)
     for (let j = 0; j < pcm.length; j++) samples[j * channels + i] = data[j]
   }
   return samples
+}
+// The samples of a sound of any form that the browser can read.
+export async function samplesOf(blob) {
+  const sound = await new OfflineAudioContext(1, 1, 48000).decodeAudioData(await blob.arrayBuffer()).catch(() => { throw Error('这段声音无法读取，没有保存。') })
+  return { samples: interleave(sound), rate: sound.sampleRate, channels: sound.numberOfChannels }
 }
 
 // With fit the range ends where the sound does: in a short film it may stop a little
@@ -1009,7 +1013,7 @@ function segments(cuts, script, count, font) {
     !cuts.length ||
     cuts.length > 150
   )
-    throw Error('字幕段落与片段数不一致')
+    throw Error(uneven)
   let last = 0,
     total = 0
   const items = cuts.map(({ start, end }, i) => {
@@ -1201,11 +1205,11 @@ export async function reviewFrames(job, canvas, player, signal, fail) {
 const moments = (timeline, count, origin) => (timeline || [{ start: 0, end: count }]).flatMap(({ start, end }) =>
   Array.from({ length: end - start }, (_, i) => origin + (start + i + 0.5) / fps))
 // What a scene behind a person has to see before it begins: pictures from all over the film, and
-// the first ones backwards, so that it is sure of the person when the film starts.
-async function prepare(scene, track, times) {
+// the first ones backwards, so that it is sure of the person when the film starts. Single pictures need no start.
+async function prepare(scene, track, times, single) {
   const size = { width: await track.getDisplayWidth(), height: await track.getDisplayHeight() }, small = size.width > size.height ? { width: 960 } : { height: 960 }
   await scene.start(size, () => new CanvasSink(track, { ...small, poolSize: 1 }).canvasesAtTimestamps(
-    Array.from({ length: 12 }, (_, i) => times[Math.floor((i + .5) * times.length / 12)])), async () => {
+    Array.from({ length: 12 }, (_, i) => times[Math.floor((i + .5) * times.length / 12)])), single ? undefined : async () => {
     const first = []
     for await (const picture of new CanvasSink(track, small).canvasesAtTimestamps(times.slice(0, 9))) first.unshift(picture)
     return first
@@ -1244,13 +1248,13 @@ export async function opening(visual, d) {
     ctx.fillStyle = '#171522'
     ctx.fillRect(0, 0, w, h)
     ctx.drawImage(picture, (w - pw) / 2, (h - ph) / 2, pw, ph)
-    return { canvas, picture: { width: picture.width, height: picture.height }, marked: await (input ? markedMovie(input) : markedPNG(visual.blob)) }
+    return { canvas, picture: { width: picture.width, height: picture.height }, marked: await (input ? markedMovie(input) : markedPicture(visual.blob)) }
   } finally {
     input?.dispose()
     picture?.close?.()
   }
 }
-// d holds the settings of a draft, as audio the record of the sound that is chosen, and as scene the room.
+// d holds the settings of a draft, as audio and song the records of the sounds that are chosen, and as scene the room.
 export async function preview(visual, d, first) {
   const { canvas, picture, marked } = first || await opening(visual, d), { width, height } = canvas
   const ctx = canvas.getContext('2d')
@@ -1264,18 +1268,18 @@ export async function preview(visual, d, first) {
     makeCaptions(script, ctx, width, +d.seconds, null, plainly(d.font), d.place, cuts, visual)(0)
     if (looked(d)) (await dressed(ctx, { ...d, script, cuts, visual, source: d.scene ? undefined : visual, seconds: +d.seconds }))(0, picture, true)
   }
-  const more = d.ai || visual.design || marked || d.audio?.synthetic
-  if (more || d.scene) drawMark(ctx, width, height, markWords(visual, d.audio, d.scene, more))
+  const made = marked || visual.design || await soundByAI(d.audio, visual) || await soundByAI(d.song)
+  if (made || d.ai || d.scene) drawMark(ctx, width, height, markWords(made, d.ai, d.scene))
   return canvas
 }
 // The looks and the title are drawn by look.js. A film without them never loads it.
 const looked = ({ font, title }) => !!title?.trim() || (!!font && !['white', 'yellow', 'panel', 'off'].includes(font))
 const plainly = (font) => looked({ font }) ? 'off' : font
 const dressed = async (ctx, film) => (await import('./look.js')).dress(ctx, film)
-// The words in the corner name what AI has made: the picture, the room, the voice or the text.
-const markWords = (visual, audio, scene, more) => visual.design
-  ? audio?.synthetic || (audio === visual && visual.talk) || scene ? 'AI 生成合成' : 'AI 生成画面'
-  : scene ? more ? 'AI 生成合成' : 'AI 合成背景' : audio?.synthetic ? 'AI 合成配音' : '文案由 AI 生成'
+// The words in the corner name what AI has made: picture or voice, only the room, or only the text.
+export const markWords = (made, text, scene) => made || (text && scene) ? 'AI 生成合成' : scene ? 'AI 合成背景' : '文案由 AI 生成'
+// A sound that was imported by an earlier version may carry a mark that this version did not know.
+const soundByAI = async (sound, visual) => !!sound && sound !== visual && !!(sound.synthetic || sound.design || await markedSound(sound.blob))
 
 // Weight subtitle boundaries by voiced 20 ms windows. This is an estimate, not speech recognition.
 function captions(text, ctx, width, seconds, sound, font, place) {
@@ -1364,9 +1368,10 @@ export async function render({
     throw Error('成片时长应为 1 至 60 秒。')
   // Imported cut durations are rounded to four decimal places in the editor.
   seconds = count / fps
-  // Whether the new background is all that AI has made.
-  const roomOnly = scene && !generated && !audio?.synthetic
-  generated ||= !!audio?.synthetic || !!scene
+  // Whether picture, voice or music come from AI. Otherwise it was the text or the room.
+  const text = generated
+  let made = !!visual.design || await soundByAI(audio, visual) || await soundByAI(tune)
+  generated ||= made || !!scene
   const width = portrait ? 1080 : 1920,
     height = portrait ? 1920 : 1080
   const avc = { bitrate: videoRate }
@@ -1411,11 +1416,9 @@ export async function render({
     signal.throwIfAborted()
     if (visual.kind === 'video') {
       movie = open(visual.blob)
-      if (await markedMovie(movie)) {
-        // A speaking clip was made to its voice. No other generated clip has sound of its own.
-        if (audio === visual && !visual.talk) throw Error(markedTrack)
-        generated = true
-      }
+      // A speaking clip was made to its voice. No other generated clip has sound of its own.
+      if (audio === visual && visual.design && !visual.talk) throw Error(markedTrack)
+      if (await markedMovie(movie)) made = generated = true
       signal.throwIfAborted()
       const track = await movie.getPrimaryVideoTrack()
       if (!track) throw Error('无法读取原视频画面')
@@ -1442,7 +1445,7 @@ export async function render({
         times,
       )
     } else {
-      if (await markedPNG(visual.blob, signal) || visual.design) generated = true
+      if (await markedPicture(visual.blob)) made = generated = true
       signal.throwIfAborted()
       still = await createImageBitmap(visual.blob)
       await scene?.start(still, () => [{ canvas: still }])
@@ -1555,7 +1558,7 @@ export async function render({
         ctx.fillStyle = 'white'
         drawText(i / fps)
         if (dress) dress(i / fps, picture)
-        if (generated) drawMark(ctx, width, height, markWords(visual, audio, scene, !roomOnly))
+        if (generated) drawMark(ctx, width, height, markWords(made, text, scene))
         await vid.add(i / fps, 1 / fps)
         signal.throwIfAborted()
         update((i + 1) / count)
@@ -1609,10 +1612,10 @@ export async function render({
         metrics += ' · AAC ' + audioRate / 1000 + ' kbps'
       } else if (track) throw Error('无声作品出现了音轨，未保存。')
       signal.throwIfAborted()
-      return { blob, metrics, master }
+      return { blob, metrics, master, generated }
     } catch (err) {
       signal.throwIfAborted()
-      throw Error('成片回读未通过。' + err.message)
+      throw Error('成片回读未通过。' + trouble(err))
     } finally {
       signal.removeEventListener('abort', stopRead)
       if (!signal.aborted) stopRead()

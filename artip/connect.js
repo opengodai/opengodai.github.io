@@ -72,12 +72,13 @@ export function open(kit, { now, need = '', then, changed }) {
         const row = button(el('span', '', services[id].name, el('small', '', '可以做：' + x.does + '。' + x.cost)), () => enter(id), 'quick')
         row.append(kit.icon('next'))
         return row
-      }), el('p', 'meta', kit.filedModels))
+      }), ...(kit.own ? [] : [el('p', 'tip', '不连接也能做：导入自己的视频，剪辑、换背景、加字幕和配乐，再导出成片。'), button('从视频创建 IP', () => document.getElementById('movieIP').click())]),
+      el('p', 'meta', kit.filedModels))
   }
   function enter(id) {
     const { name } = services[id], x = facts[id], control = new AbortController()
-    const field = Object.assign(el('input'), { type: 'password', autocomplete: 'off', spellcheck: false, placeholder: '粘贴密钥', maxLength: 240 })
-    const host = id === 'bailian' && Object.assign(el('input'), { autocomplete: 'off', spellcheck: false, placeholder: 'llm-….cn-beijing.maas.aliyuncs.com', maxLength: 200 })
+    const field = Object.assign(el('input'), { type: 'password', autocomplete: 'off', spellcheck: false, placeholder: '粘贴密钥', maxLength: 400 })
+    const host = id === 'bailian' && Object.assign(el('input'), { autocomplete: 'off', spellcheck: false, placeholder: 'llm-….cn-beijing.maas.aliyuncs.com', maxLength: 400 })
     const always = Object.assign(el('input'), { type: 'checkbox', checked: true })
     const key = show('连接' + name,
       el('p', 'meta', x.need),
@@ -86,9 +87,7 @@ export function open(kit, { now, need = '', then, changed }) {
       el('label', 'consent', always, '记住密钥，下次不用再填。公用电脑请不要勾选。'),
       el('p', 'meta', '密钥只发给' + name + '。使用 AI 功能时，填写的文字、选用的图片和录音会发给它处理。请只用本人或已得到同意的人的形象和声音。'),
       button('检查并连接', async () => {
-        // Both may have been copied together.
-        const [, sk] = /(sk-[\x21-\x7e]+)/.exec(field.value) || [], given = host && /maas/.test(field.value)
-        const conn = await check(id, given && sk ? sk : field.value, host ? host.value + ' ' + field.value : '', control.signal)
+        const conn = await check(id, field.value, host ? host.value : '', control.signal)
         if (key !== kit.token) return
         keep(conn, always.checked)
         changed(conn)

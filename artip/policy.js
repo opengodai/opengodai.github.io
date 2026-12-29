@@ -9,7 +9,6 @@
 // stop: reason and words. talk: subjects that may be spoken of, with care. fine: words that only
 // look like one of the others.
 
-const pupils = '小学生 初中生 高中生 中学生 初三 初二 学生党 学生妹 未成年 没成年 没满# 未满# 不满# 十一岁 十二岁 十三岁 十四岁 十五岁 十六岁 11岁 12岁 13岁 14岁 15岁 16岁 十二三岁 十三四岁 十四五岁 十五六岁 小朋友 小孩 小同学 同学们 弟弟妹妹 弟弟们 小弟弟 小妹妹 小姑娘 小宝贝 儿童 幼儿 青少年 放学 校门口 学校门口 校服 学生证'
 const offer = '#块 #元 #百 #千 #万 #一个 #一套 #一盒 #一瓶 #一份 #一张 #一次 #一只 #一克 #一支 包邮 到付 现货 有货 到货 批发 整箱 出售 供应 代购 低价出 便宜出 要的 想要的 想试的 想玩的 需要的 懂的 都懂 老客 老顾客 老地方 老价格 老价钱 私信 私聊 私我 加我 找我 滴我 进群 联系 来拿 送货 送到 同城 闪送 配送 发货 上门 快递'
 const illness = '癌 肿瘤 瘤子 糖尿病 尿毒症 高血压 血糖 心脏病 肝病 肾病 抑郁 发烧 抽风 瘫 肚子疼 腰疼 腿疼 头疼 结石 风湿 哮喘 白血病 重病 绝症 生病 有病 得病 得了病 病人 病根'
 const pupilsOf = '小学生 初中生 高中生 中学生 学生党 学生仔 未成年 没成年 没满#岁 未满#岁 不满#岁 未满#周岁 不满#周岁 没满十八 未满十八 不满十八 ' +
@@ -678,17 +677,35 @@ export function adopted(text) {
   return text
 }
 
+// The hidden mark for what AI has made: the object of GB 45438-2025, appendix E. The guides of TC260 for films,
+// pictures and sound (TC260-PG-20257A, 20259A and 202510A) say where a file holds it, under the name AIGC.
 export function provenance(id = crypto.randomUUID()) {
   return JSON.stringify({
-    AIGC: {
-      Label: '1',
-      ContentProducer: 'OpenGodAI',
-      ProduceID: id,
-      ReservedCode1: '',
-      // At the first writing both are those of the producer: GB 45438-2025, appendix E.
-      ContentPropagator: 'OpenGodAI',
-      PropagateID: id,
-      ReservedCode2: '',
-    },
+    Label: '1',
+    ContentProducer: 'OpenGodAI',
+    ProduceID: id,
+    ReservedCode1: '',
+    // At the first writing both are those of the producer.
+    ContentPropagator: 'OpenGodAI',
+    PropagateID: id,
+    ReservedCode2: '',
   })
 }
+// The standard itself, some services and earlier versions of ArtIP have the object below a second AIGC.
+function told(mark) {
+  try {
+    const all = JSON.parse(mark)
+    return all?.AIGC ?? all
+  } catch { return null }
+}
+// Whether a mark says that AI has made something, may have or seems to have (1, 2, 3). Only services that work
+// with AI write one, so what cannot be understood counts as well.
+export const fromAI = (mark) => !!mark && String(told(mark)?.Label ?? 1) !== '0'
+// The mark that a file came with, in the form of today, or a new one.
+export const keptMark = (mark) => fromAI(mark) && told(mark)?.Label ? JSON.stringify(told(mark)) : provenance()
+// A text has its mark in a last line, which goes along when the text is copied.
+export const textMark = '（内容由 AI 生成）'
+export const markText = (text) => text.includes(textMark) ? text : text.trimEnd() + '\n' + textMark
+export const unmarked = (text) => text.replaceAll('\n' + textMark, '').replaceAll(textMark, '')
+// Whether somebody who types has written another text: neither the beginning nor the end of the old one is left.
+export const another = (before, now) => now.slice(0, 3) !== before.slice(0, 3) && now.slice(-3) !== before.slice(-3)

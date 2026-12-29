@@ -2,6 +2,7 @@
 // belongs to the draft: the name of a room, or the id of a picture of one's own.
 import { kept } from './load.js'
 import { openScene, cover } from './cutout.js'
+import { unreadable } from './trouble.js'
 
 // Where the person stands depends on the part of the film that is shown, not on the room.
 const film = (d) => JSON.stringify([d.visual, d.orientation, d.seconds, d.cuts?.map(({ start, end }) => [start, end])])
@@ -64,15 +65,16 @@ async function look(kit) {
 }
 // A picture of one's own is kept with the role, no larger than a film needs it.
 async function keep(kit, file) {
-  const role = kit.active, picture = await createImageBitmap(file).catch(() => { throw Error('这张图片无法读取，请换一张。') })
+  const role = kit.active, picture = await createImageBitmap(file).catch(() => { throw Error(unreadable('image', file.name)) })
   const share = Math.min(1, 1920 / Math.min(picture.width, picture.height), 4096 / Math.max(picture.width, picture.height))
   const canvas = new OffscreenCanvas(Math.round(picture.width * share), Math.round(picture.height * share)), ctx = canvas.getContext('2d', { alpha: false })
   ctx.fillStyle = 'white'
   ctx.fillRect(0, 0, canvas.width, canvas.height)
   ctx.drawImage(picture, 0, 0, canvas.width, canvas.height)
   picture.close()
+  const { markedPicture, markPicture } = await import('/artip/render.js'), made = await markedPicture(file) // drawing it anew takes the mark of AI away
   const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: .9 }), id = kit.uid()
-  await kit.save({ id, role, kind: 'image', backdrop: true, name: '背景-' + file.name.replace(/\.[^.]*$/, '') + '.jpg', created: Date.now(), blob })
+  await kit.save({ id, role, kind: 'image', backdrop: true, ...(made ? { design: true } : {}), name: '背景-' + file.name.replace(/\.[^.]*$/, '') + '.jpg', created: Date.now(), blob: made ? await markPicture(blob) : blob })
   return id
 }
 

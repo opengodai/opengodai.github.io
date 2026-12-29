@@ -2,6 +2,7 @@
 // choose from, the title and the music. Whatever is tapped is seen in the picture at once.
 import { sample, drawCovered } from './look.js'
 import { loops, tuneOf, checkTune } from './music.js'
+import { trouble } from './trouble.js'
 
 const $ = (id) => document.getElementById(id), kinds = { mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', aac: 'audio/aac' }
 let kit, first, turn = 0, seen = '', stop
@@ -69,7 +70,9 @@ async function refresh() {
       }
       const made = await first.made
       if (now !== turn) return
-      const canvas = await preview(visual, { ...d, scene: !!d.backdrop, script: text, audio: soundOf(d, visual) }, { ...made, canvas: copy(made.canvas) })
+      const draw = (more) => preview(visual, { ...d, scene: !!d.backdrop, script: text, audio: soundOf(d, visual), song: kit.get(d.music), ...more }, { ...made, canvas: copy(made.canvas) })
+      // Words that do not fit are told below the picture, which then goes without them.
+      const canvas = await draw().catch((err) => { note = trouble(err); return draw({ font: 'off', title: '' }) })
       if (now !== turn) return
       if ($('covered').checked) drawCovered(canvas.getContext('2d'))
       const old = box.querySelector('canvas')
@@ -81,8 +84,8 @@ async function refresh() {
     }
   } catch (err) {
     if (now !== turn) return
-    note = err.message
-    if (!box.querySelector('canvas')) box.replaceChildren('暂时无法显示')
+    note = trouble(err)
+    box.replaceChildren('暂时无法显示') // never the picture of something else
   }
   $('shownNote').hidden = !note
   $('shownNote').textContent = note
@@ -145,11 +148,12 @@ async function bring(file) {
   const kind = file.type.startsWith('audio/') ? file.type : kinds[/\.(\w+)$/.exec(file.name)?.[1]?.toLowerCase()], role = kit.active, d = kit.draft()
   if (!kind) throw Error('请选择 mp3、m4a、wav 或 aac 音乐文件。')
   await checkTune(file)
-  const item = { id: kit.uid(), role, kind: 'music', name: file.name, created: Date.now(), blob: file.type === kind ? file : new File([file], file.name, { type: kind }) }
+  const made = await (await import('/artip/render.js')).markedSound(file)
+  const item = { id: kit.uid(), role, kind: 'music', name: file.name, created: Date.now(), blob: file.type === kind ? file : new File([file], file.name, { type: kind }), ...(made ? { design: true } : {}) }
   await kit.save(item)
   d.music = item.id
   kit.draw()
-  kit.toast('音乐已保存到本机')
+  kit.toast(made ? '已保存。这是 AI 生成的音乐，用它导出的成片会写明' : '音乐已保存到本机')
 }
 // The sound of the film as it will be, without waiting for its pictures.
 function trial() {
@@ -171,6 +175,7 @@ function trial() {
     await player.play().catch(() => {}) // some browsers want a second tap
   }), player] : []))
   player.controls = player.hidden = true
+  player.controlsList?.add('nodownload') // the voice may be one by AI
   stop = () => {
     player.pause()
     if (address) URL.revokeObjectURL(address)

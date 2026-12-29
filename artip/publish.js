@@ -2,25 +2,15 @@
 // another app. ArtIP publishes nothing by itself.
 import { cover, looks, lookOf, sample } from './look.js'
 import { firstSentence } from './finish.js'
+import { markText, another } from './policy.js'
 
-const fps = 30
-// The clearest pictures of the film, not all from one moment. They come from the material without
-// subtitles where that is still there and nothing was put behind the person.
-async function pictures(kit, job, signal) {
-  const { stills, filmFacts } = await import('/artip/render.js'), { recipe = {} } = job, visual = kit.get(job.visual)
-  if (visual?.kind === 'image' && !recipe.backdrop) {
-    const bitmap = await createImageBitmap(visual.blob), canvas = Object.assign(document.createElement('canvas'), { width: bitmap.width, height: bitmap.height })
-    canvas.getContext('2d').drawImage(bitmap, 0, 0)
-    bitmap.close()
-    return [canvas]
-  }
-  const own = visual?.kind === 'video' && !recipe.backdrop, blob = own ? visual.blob : job.blob, { seconds } = await filmFacts(blob)
-  const long = own && !recipe.cuts ? Math.min(seconds, +recipe.seconds || seconds) : seconds, spread = [.03, .14, .26, .38, .5, .62, .74, .86, .96]
-  const shares = own && recipe.cuts ? spread.map((x) => { const c = recipe.cuts[Math.floor(x * recipe.cuts.length)]; return (c.start + c.end) / 2 / fps / seconds }) : spread.map((x) => x * long / seconds)
+const fps = 30, spread = [.03, .14, .26, .38, .5, .62, .74, .86, .96]
+// The clearest of some pictures, not all from one moment.
+async function clearest(kit, frames, signal) {
   const small = document.createElement('canvas'), found = []
   small.width = small.height = 96
   const pen = small.getContext('2d', { willReadFrequently: true })
-  for await (const { canvas } of stills(blob, [...new Set(shares)].filter((x) => x >= 0 && x < 1).sort((a, b) => a - b))) {
+  for await (const { canvas } of frames) {
     signal.throwIfAborted()
     const side = Math.min(canvas.width, canvas.height) * .56, copy = document.createElement('canvas'), scale = Math.min(1, 1920 / Math.max(canvas.width, canvas.height))
     pen.drawImage(canvas, (canvas.width - side) / 2, (canvas.height - side) * .4, side, side, 0, 0, 96, 96)
@@ -30,6 +20,26 @@ async function pictures(kit, job, signal) {
     found.push({ copy, at: found.length, score: kit.frameQuality(pen.getImageData(0, 0, 96, 96).data, 96, 96) })
   }
   return found.sort((a, b) => b.score - a.score).slice(0, 5).sort((a, b) => a.at - b.at).map((x) => x.copy)
+}
+// Pictures from the material have neither subtitles nor a mark. The person stands in the room of the film.
+// corner is what a cover made from them has to say: whether AI has made the picture or the room, not the voice.
+async function fromMaterial(kit, visual, { recipe = {} }, signal, tell) {
+  if (recipe.backdrop && !kit.rooms[recipe.backdrop] && !kit.get(recipe.backdrop)) throw Error('背景图片已经删除。')
+  const { stills, filmFacts, opening, markedMP4, markedPicture, markWords } = await import('/artip/render.js')
+  const scene = recipe.backdrop ? await (await import('/artip/backdrop.js')).scene(kit, recipe, signal, tell) : undefined
+  try {
+    const image = visual.kind === 'image', made = visual.design || await (image ? markedPicture : markedMP4)(visual.blob), corner = made || scene ? markWords(made, false, scene) : ''
+    if (image && scene) return { corner, list: [(await opening(visual, { ...recipe, scene })).canvas] }
+    if (image) {
+      const bitmap = await createImageBitmap(visual.blob), canvas = Object.assign(document.createElement('canvas'), { width: bitmap.width, height: bitmap.height })
+      canvas.getContext('2d').drawImage(bitmap, 0, 0)
+      bitmap.close()
+      return { corner, list: [canvas] }
+    }
+    const { seconds } = await filmFacts(visual.blob), long = Math.min(seconds, +recipe.seconds || seconds)
+    const shares = spread.map(recipe.cuts ? (x) => { const c = recipe.cuts[Math.floor(x * recipe.cuts.length)]; return (c.start + c.end) / 2 / fps / seconds } : (x) => x * long / seconds)
+    return { corner, list: await clearest(kit, stills(visual.blob, [...new Set(shares)].filter((x) => x >= 0 && x < 1).sort((a, b) => a - b), scene, recipe), signal) }
+  } finally { scene?.close() }
 }
 function fill(ctx, picture) {
   const { width, height } = ctx.canvas, scale = Math.max(width / picture.width, height / picture.height), w = picture.width * scale, h = picture.height * scale
@@ -48,22 +58,28 @@ export async function open(kit, job) {
   const title = Object.assign(el('input'), { maxLength: 24, value: recipe.title || firstSentence(script), placeholder: '封面上的大字，可以不填' })
   const status = el('p', 'tip', '正在从成片里挑画面…'), shots = el('div', 'rail'), styles = el('div', 'rail looks'), words = Object.assign(el('textarea'), { rows: 6, maxLength: 1000, value: starting(recipe.title || firstSentence(script), script) })
   const name = 'ArtIP-' + job.created, film = new File([job.blob], name + '.mp4', { type: 'video/mp4' })
-  let picture, look = lookOf(recipe.font) ? recipe.font : 'pop', made = true, turn = 0
+  const remind = Object.assign(el('p', 'tip', '发布到抖音、小红书、视频号时，请勾选“内容由 AI 生成”。'), { hidden: true })
+  let picture, look = lookOf(recipe.font) ? recipe.font : 'pop', corner, marked, render, turn = 0, before = words.value, filmByAI, wordsByAI = !!recipe.ai
+  const wrote = (text, ai) => {
+    before = text
+    wordsByAI = ai
+    remind.hidden = !filmByAI && !wordsByAI
+  }
   status.setAttribute('role', 'status')
   canvas.setAttribute('aria-label', '封面')
   const paint = async () => {
     const now = ++turn, draft = Object.assign(document.createElement('canvas'), { width: canvas.width, height: canvas.height }), pen = draft.getContext('2d')
     fill(pen, picture)
     await cover(pen, look, title.value).catch((err) => { if (now === turn) kit.error(err) })
+    if (corner) render.drawMark(pen, canvas.width, canvas.height, corner)
     if (now === turn) ctx.drawImage(draft, 0, 0)
   }
   const choose = (rail, tile) => { for (const b of rail.children) b.setAttribute('aria-pressed', String(b === tile)) }
-  title.oninput = () => paint()
+  title.oninput = () => { if (picture) paint() }
   const save = button('保存封面', async () => {
     if (kit.severe(title.value)) throw Error('标题包含高风险内容，请先修改。')
-    const file = new File([await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .94))], name + '-封面.jpg', { type: 'image/jpeg' })
-    if (made) return kit.takeOut(file, 'image', file.name)
-    const url = URL.createObjectURL(file), link = kit.download(url, file.name)
+    const shown = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .94))
+    const url = URL.createObjectURL(marked ? await render.markPicture(shown) : shown), link = kit.download(url, name + '-封面.jpg')
     body.append(link)
     try { link.click() } finally { link.remove() }
     setTimeout(() => URL.revokeObjectURL(url), 60000)
@@ -76,26 +92,38 @@ export async function open(kit, job) {
       const { text, risks } = await kit.writer.titles(script, +recipe.seconds || 10, yes, signal)
       if (key !== kit.token) return
       words.value = text
+      wrote(text, true)
       notes.replaceChildren(...risks.map((x) => el('p', 'riskNote', x)))
     } finally { ask.textContent = 'AI 写标题和话题' }
   }, 'accent'), notes = el('div')
   const key = show('封面和发布', canvas, status, shots, el('label', '', '封面标题', title), styles, save,
     el('div', 'line', el('b', '', '发布文字'), ask), words, notes, ...(yes ? [yes.node] : []), button('复制文字', async () => {
-      await navigator.clipboard.writeText(words.value)
-      kit.toast('已复制')
-    }),
+      await navigator.clipboard.writeText(wordsByAI ? markText(words.value) : words.value)
+      kit.toast(wordsByAI ? '已复制，最后一行写明内容由 AI 生成' : '已复制')
+    }), remind,
     ...(navigator.canShare?.({ files: [film] }) ? [button('分享视频到其他应用', () => navigator.share({ files: [film] }).catch((err) => { if (err.name !== 'AbortError') throw Error('没有分享出去，请先下载视频。') }), 'primary')] : []),
     kit.download(kit.src(job), film.name, '下载视频'))
-  const remind = el('p', 'tip', '发布到抖音、小红书、视频号时，请勾选“内容由 AI 生成”。')
   words.setAttribute('aria-label', '发布文字')
+  words.onpaste = (e) => e.stopPropagation() // here a text keeps its mark
+  words.oninput = () => wrote(words.value, wordsByAI && !another(before, words.value))
   kit.cleanup = () => control.abort()
   try {
-    made = await import('/artip/render.js').then((x) => x.markedFilm(job.blob))
-    const found = await pictures(kit, job, signal)
+    render = await import('/artip/render.js')
+    const visual = kit.get(job.visual)
+    filmByAI = await render.markedMP4(job.blob)
+    let why = '原素材已经删除。', written = '', found = visual && await fromMaterial(kit, visual, job, signal, (text) => { status.textContent = text }).catch((err) => { why = err.message })
+    signal.throwIfAborted()
+    if (!found?.list.length) {
+      // The film has its own mark in the corner.
+      found = { list: await clearest(kit, render.stills(job.blob, spread), signal), marked: filmByAI }
+      written = [recipe.font !== 'off' && '字幕', recipe.title?.trim() && '标题'].filter(Boolean).join('和')
+      if (written) title.value = ''
+    }
     if (key !== kit.token) return
-    if (!found.length) throw Error('没有取到画面，请直接下载视频。')
-    if (made) body.append(remind)
-    shots.append(...found.map((x) => {
+    if (!found.list.length) throw Error('没有取到画面，请直接下载视频。')
+    ;({ corner, marked = !!corner } = found)
+    wrote(words.value, wordsByAI)
+    shots.append(...found.list.map((x) => {
       const small = Object.assign(el('canvas'), { width: wide ? 240 : 135, height: wide ? 135 : 240 }), tile = button(small, () => {
         picture = x
         choose(shots, tile)
@@ -104,10 +132,11 @@ export async function open(kit, job) {
       fill(small.getContext('2d'), x)
       return tile
     }))
-    picture = found[0]
+    picture = found.list[0]
     choose(shots, shots.children[0])
     await paint()
-    status.remove()
+    if (found.corner === undefined) status.textContent = why + '画面取自成片' + (written ? '，上面已有' + written + '，封面标题先空着。' : '。')
+    else status.remove()
     save.disabled = false
     const called = Object.fromEntries(Array.from(document.getElementById('font').options, (x) => [x.value, x.text]))
     for (const { id } of looks) {
@@ -119,7 +148,7 @@ export async function open(kit, job) {
       tile.append(called[id])
       tile.setAttribute('aria-pressed', String(id === look))
       styles.append(tile)
-      sample(small, id, title.value || '标题', picture).catch(() => {})
+      sample(small, id, title.value || '标题', written ? undefined : picture).catch(() => {})
     }
   } catch (err) {
     if (key !== kit.token) return

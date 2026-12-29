@@ -247,9 +247,11 @@ function tokenTimes({ tokens, timestamps: times }, text, seconds) {
   })
 }
 
+// A film that is brought in may be longer than the one that is made of it.
+const longest = 180, wrongLength = '提取文案支持 1 秒至 3 分钟的素材。太长时，请先在手机相册里截短再导入。'
 function transcript(result, seconds) {
-  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 60.001)
-    throw Error('原片需在 1 到 60 秒内')
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > longest + .001)
+    throw Error(wrongLength)
   if (typeof result?.text !== 'string' || !result.text.trim())
     throw Error('未听清普通话，请尝试更清晰的录音。')
   const text = result.text.trim()
@@ -338,31 +340,53 @@ function splitsWord(chars, at) {
     wordLink(left, right, fold(chars[at + 1]))
 }
 
-export function timedRows(result, seconds) {
+// Where the lines of a heard text end: where the speaker pauses or a clause ends, never inside a
+// word or a number. places tells what it costs to end a line before a character, and said when
+// somebody speaks, see seams() and voiced() in look.js. The cheapest way through the text is taken.
+const lineCost = (n) => 1 + Math.max(0, 5 - n) * .7 + Math.max(0, n - 10) ** 1.5 * .25
+export function timedRows(result, seconds, places, said) {
   const { text, stamps } = transcript(result, seconds)
   const last = Math.floor(seconds * 30 + 0.001)
   const positions = []
   const normalized = clean(text, positions)
   if (!stamps || !normalized || last <= stamps.at(-1).last * 30) return [{ text }]
   const blocked = unitBoundaries(normalized)
-  const chars = Array.from(text)
-  let start = 0, offset = 0, pos = 0
-  const cuts = []
-  for (let i = 1; i < chars.length; i++) {
-    while (positions[pos] < i) pos++
-    const t = stamps[i].first, prev = stamps[i - 1].last
-    const frame = Math.floor(t * 30)
-    if (frame <= prev * 30 || frame - start < 21 || last - frame < 18) continue
-    if (i - offset < 13 && t - prev < 0.46) continue
-    if (splitsNumber(normalized, pos, blocked) || splitsWord(chars, i)) continue
-    const line = chars.slice(offset, i).join('').trim()
-    if (!line || !chars.slice(i).join('').trim()) continue
-    cuts.push({ start, end: frame, text: line })
-    start = frame
-    offset = i
+  const chars = Array.from(text), at = stamps.map((x) => Math.floor(x.first * 30))
+  const steps = stamps.slice(1).map((x, i) => x.first - stamps[i].last)
+  const usual = steps.slice().sort((a, b) => a - b)[steps.length >> 1]
+  // Seconds of silence before a character. A time may be a little earlier than the voice. With music
+  // behind it nothing is silent, and what the times leave between two characters still tells something.
+  const silence = (i) => {
+    const rest = Math.max(0, steps[i - 1] - usual)
+    if (!said) return rest
+    let n = 0
+    for (let k = Math.floor(stamps[i - 1].last * 50); k < Math.min(said.length, (stamps[i].first + .2) * 50); k++) n += !said[k]
+    return Math.max(n / 50, rest / 2)
   }
-  cuts.push({ start, end: last, text: chars.slice(offset).join('').trim() })
-  return cuts
+  const ends = [{ i: 0, frame: 0, sum: 0 }]
+  for (let i = 1, pos = 0, offset = 0; i <= chars.length; i++) {
+    const end = i === chars.length, frame = end ? last : at[i]
+    offset += chars[i - 1].length
+    while (positions[pos] < i) pos++
+    if (!end && (frame <= stamps[i - 1].last * 30 || last - frame < 18 ||
+        splitsNumber(normalized, pos, blocked) || splitsWord(chars, i) || !chars.slice(i).join('').trim())) continue
+    let own = 0
+    if (!end) {
+      const pause = silence(i), price = places ? places.get(offset) ?? Infinity : 1.7
+      own = (pause > .2 && price > 1.7 ? 1.7 + (price - 1.7) * .3 : price) - Math.min(9, 12 * pause)
+    }
+    const next = { i, frame, sum: Infinity }
+    for (const from of ends) {
+      const line = chars.slice(from.i, i).join('').trim()
+      if (!line || (from.i || !end) && frame - from.frame < (end ? 18 : 21)) continue
+      const sum = from.sum + own + lineCost(clean(line).length)
+      if (sum < next.sum) Object.assign(next, { sum, from, line })
+    }
+    if (next.from) ends.push(next)
+  }
+  const rows = []
+  for (let x = ends.at(-1); x.from; x = x.from) rows.unshift({ start: x.from.frame, end: x.frame, text: x.line })
+  return rows
 }
 // Keep recognition on the decoded sample clock. Rendering a BufferSource
 // into a 16 kHz OfflineAudioContext can fold frequencies above 8 kHz into
@@ -411,11 +435,11 @@ async function recognitionPCM(sound, signal) {
   const { duration, sampleRate: rate, length, numberOfChannels: count } = sound
   const frames = Math.round(length * asrRate / rate)
   if (!Number.isSafeInteger(rate) || rate < 3000 || rate > 384000 ||
-      !Number.isSafeInteger(length) || length < rate || length > 60 * rate ||
+      !Number.isSafeInteger(length) || length < rate || length > longest * rate ||
       !Number.isSafeInteger(count) || count < 1 || count > 32 ||
       length * count * 4 > 96 * 1024 * 1024 - 4096 ||
       !Number.isFinite(duration) || Math.abs(duration * rate - length) > .01)
-    throw Error('转写支持 1 至 60 秒的素材，请先截取需要的段落。')
+    throw Error(wrongLength)
   const invalid = '音轨采样异常，无法转写。'
   const silent = '未检测到可转写的声音，请检查音轨和声道。'
   const channels = Array.from({ length: count }, (_, c) => sound.getChannelData(c))
@@ -483,8 +507,35 @@ async function recognitionPCM(sound, signal) {
   return new Uint8Array(pcm.buffer)
 }
 
+// A recogniser takes a minute at most. A longer sound is cut where it is quietest.
+function windows(pcm) {
+  const x = new Int16Array(pcm.buffer), parts = []
+  for (let from = 0, to; from < x.length; from = to) {
+    to = x.length
+    let least = Infinity
+    for (let at = from + 40 * asrRate; x.length > from + 60 * asrRate && at < from + 58 * asrRate; at += asrRate / 10) {
+      let sum = 0
+      for (let i = at - asrRate / 10; i < at + asrRate / 10; i++) sum += x[i] * x[i]
+      if (sum < least) [least, to] = [sum, at]
+    }
+    parts.push({ from: from / asrRate, pcm: pcm.slice(from * 2, to * 2) })
+  }
+  return parts
+}
+// What was heard in the parts, one behind the other. Times are only there when every part has them.
+function joined(heard) {
+  const all = { text: '', tokens: [], timestamps: [] }
+  for (const { from, text, tokens, timestamps } of heard) {
+    if (typeof text !== 'string' || !text.trim()) continue
+    all.text += (/[!-~]$/.test(all.text) ? ' ' : '') + text.trim()
+    all.tokens = all.tokens && tokens?.length ? all.tokens.concat(tokens) : null
+    all.timestamps = all.tokens && timestamps?.length ? all.timestamps.concat(timestamps.map((t) => +(t + from).toFixed(2))) : null
+  }
+  return all
+}
+
 // own is given where this browser recognises the speech itself. It is told how much of what that
-// needs has been loaded.
+// needs has been loaded, and how much of the sound has been heard.
 async function transcription(sound, signal, own) {
   signal.throwIfAborted()
   const job = new AbortController()
@@ -492,29 +543,37 @@ async function transcription(sound, signal, own) {
   window.addEventListener('pagehide', stop, { once: true })
   signal.addEventListener('abort', stop, { once: true })
   try {
-    const pcm = await recognitionPCM(sound, job.signal)
-    job.signal.throwIfAborted()
-    if (!own && (globalThis.location?.origin === 'http://127.0.0.1:18299' || globalThis.artipRemote === true)) {
-      const response = await fetch('/artip/api/transcript', {
-        method: 'POST', mode: 'same-origin', redirect: 'error', credentials: 'omit',
-        signal: job.signal, body: pcm,
-        headers: { 'X-ArtIP-Consent': 'local-transcript-v1', 'Content-Type': 'application/octet-stream' },
-      })
-      if (!response.ok) throw Error(response.status === 429 ? '本机正在转写，请稍后重试。' : '本机未能识别原声，请检查音轨和模型。')
-      const result = await response.json()
+    const parts = windows(await recognitionPCM(sound, job.signal)), heard = []
+    for (const { from, pcm } of parts) {
       job.signal.throwIfAborted()
-      return result
+      heard.push({ from, ...await heardIn(pcm, job.signal, own && ((share) => own(share, heard.length / parts.length))) })
     }
-    if (!window.ArtIPSpeech) return await (await import('/artip/hear.js')).hear(pcm, job.signal, own)
-    const bytes = await infer('', 1, pcm, job.signal)
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+    return parts.length > 1 ? joined(heard) : heard[0]
   } finally {
     signal.removeEventListener('abort', stop)
     window.removeEventListener('pagehide', stop)
   }
 }
+async function heardIn(pcm, signal, own) {
+  if (!own && (globalThis.location?.origin === 'http://127.0.0.1:18299' || globalThis.artipRemote === true)) {
+    const response = await fetch('/artip/api/transcript', {
+      method: 'POST', mode: 'same-origin', redirect: 'error', credentials: 'omit',
+      signal, body: pcm,
+      headers: { 'X-ArtIP-Consent': 'local-transcript-v1', 'Content-Type': 'application/octet-stream' },
+    })
+    if (!response.ok) throw Error(response.status === 429 ? '本机正在转写，请稍后重试。' : '本机未能识别原声，请检查音轨和模型。')
+    const result = await response.json()
+    signal.throwIfAborted()
+    return result
+  }
+  if (!window.ArtIPSpeech) return (await import('/artip/hear.js')).hear(pcm, signal, own)
+  const bytes = await infer('', 1, pcm, signal)
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+}
 export async function recognize(sound, signal, own) {
-  return timedRows(await transcription(sound, signal, own), sound.duration)
+  const result = await transcription(sound, signal, own)
+  const { seams, voiced } = await import('/artip/look.js')
+  return timedRows(result, sound.duration, seams(String(result?.text).trim()), voiced(sound))
 }
 // Compare the entire generated voice, including any extra lead-in or tail.
 // A recognizer mismatch is a reason to listen, never an automatic correction.
@@ -630,7 +689,7 @@ export function subtitles(rows) {
   let end = 0
   for (const row of rows) {
     if (!Number.isSafeInteger(row?.start) || !Number.isSafeInteger(row.end) ||
-        row.start < end || row.end <= row.start || row.end > 1800 ||
+        row.start < end || row.end <= row.start || row.end > longest * 30 ||
         typeof row.text !== 'string' || !row.text.trim() || /[\r\n]/u.test(row.text))
       throw Error('缺少可靠时间码')
     end = row.end

@@ -6,6 +6,7 @@
   --light: #f8f8fb;
   --line: #e9e9f0;
   --acid: #cbff70;
+  --pad: 17px; /* the inner edge of a card */
   font:
     15px/1.5 -apple-system,
     BlinkMacSystemFont,
@@ -21,6 +22,12 @@
 }
 [hidden] {
   display: none !important;
+}
+/* A long press on a small picture belongs to its button and not to the menu that saves pictures. */
+button img,
+button canvas,
+#cover > img {
+  pointer-events: none;
 }
 body {
   margin: 0 auto;
@@ -186,9 +193,9 @@ h2 {
   right: -5px;
   top: 0;
   height: 100%;
-  width: 62%;
+  width: min(62%, 260px); /* a wider one would show less of its height, and cut off the head */
   object-fit: cover;
-  object-position: 50% 25%;
+  object-position: 52% 22%;
   mask-image: linear-gradient(90deg, transparent, #000 45%);
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 45%);
 }
@@ -355,7 +362,7 @@ nav button[aria-current] i {
   border-radius: 21px;
   background: #fff;
   margin: 0 0 13px;
-  padding: 17px;
+  padding: var(--pad);
   border: 1px solid var(--line);
 }
 .card > .line {
@@ -385,6 +392,15 @@ select {
   font-size: 16px;
   padding: 10px 12px;
   font-weight: 400;
+}
+/* Safari on a Mac draws a list as a small button of its own, whatever height it is given. */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background: #f8f8fb
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' fill='none' stroke='%23686877' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m1 1.5 5 5 5-5'/%3E%3C/svg%3E")
+    no-repeat right 12px center / 12px 8px;
 }
 textarea {
   resize: vertical;
@@ -424,7 +440,8 @@ textarea {
   resize: none;
 }
 #sheetBody .learned select {
-  padding-inline: 8px 2px;
+  padding-inline: 8px 22px;
+  background-position-x: right 6px;
 }
 #sheetBody .learned .split label {
   margin-bottom: 10px;
@@ -505,16 +522,32 @@ textarea {
 }
 #portraitList button.pic,
 #backdrop button.pic {
+  display: grid;
+  gap: 3px;
+  justify-items: center;
+  align-content: start;
   padding: 3px;
   border-radius: 16px;
   border-width: 2px;
   position: relative;
 }
-.pic img {
+.pic img,
+#portraitList canvas {
   width: 75px;
   height: 88px;
   object-fit: cover;
   border-radius: 11px;
+}
+#portraitList canvas {
+  background: #171522;
+}
+.pic small {
+  overflow: hidden;
+  max-width: 75px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: inherit;
 }
 .pic[aria-pressed='true']::after {
   content: '✓';
@@ -610,7 +643,7 @@ textarea {
   margin-bottom: 17px;
 }
 .filters select {
-  background: #fff;
+  background-color: #fff;
   font-size: 14px;
 }
 .consent {
@@ -760,7 +793,8 @@ dialog > .line {
   position: sticky;
   top: -8px;
   background: white;
-  padding: 5px 0 11px;
+  margin: 0 -20px;
+  padding: 5px 20px 11px;
   z-index: 1;
 }
 #fileExport {
@@ -882,7 +916,7 @@ pre {
     padding: 19px 16px;
   }
   .card {
-    padding: 13px;
+    --pad: 13px;
   }
   .tiles {
     gap: 7px;
@@ -919,20 +953,10 @@ pre {
 #portraitList {
   margin-top: 9px;
 }
-#portraitList .video {
-  padding: 0 12px;
-  white-space: normal;
+#portraitList .pic:has(small)[aria-pressed='true']::after {
+  bottom: 28px;
 }
 /* The rooms of the card 换背景 stand in a row like the pictures above. */
-#backdrop button.pic {
-  display: grid;
-  gap: 3px;
-  justify-items: center;
-}
-#backdrop .pic small {
-  font-size: 12px;
-  color: inherit;
-}
 #backdrop .pic i {
   display: grid;
   place-items: center;
@@ -1013,6 +1037,14 @@ pre {
 }
 #sheetBody .danger {
   color: #b21d38;
+}
+#sheetBody .danger.primary {
+  color: white;
+  background: #b21d38;
+}
+.cancel {
+  border-radius: 16px;
+  background: #efeef4;
 }
 #sheetBody label:has(input[type='file']) {
   position: relative;
@@ -1111,7 +1143,9 @@ pre {
     margin: 0;
   }
 }
+/* Pulling the page down at its top does not load it anew. */
 html {
+  overscroll-behavior-y: none;
   scroll-padding-bottom: calc(97px + env(safe-area-inset-bottom));
 }
 #sheetBody {
@@ -1347,7 +1381,8 @@ html {
     gap: 5px;
   }
   .filters select {
-    padding-inline: 6px;
+    padding-inline: 8px 24px;
+    background-position-x: right 7px;
   }
 }
 
@@ -1637,9 +1672,6 @@ html {
   .airow button {
     font-size: 13px;
   }
-  .paper {
-    padding: 13px;
-  }
 }
 
 #cover {
@@ -1651,9 +1683,6 @@ html {
   background: var(--light);
   margin: 0;
   padding: 18px 0 12px;
-}
-#cover > img {
-  object-position: 52% 39%;
 }
 #cover:has(img)::before {
   background: linear-gradient(
@@ -1744,12 +1773,11 @@ html {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
-.frameChoices button {
-  display: grid;
-  height: auto;
+#sheetBody .frameChoices button {
+  flex-direction: column;
   gap: 4px;
   padding: 6px;
-  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .frameChoices canvas {
   width: 100%;
@@ -1763,8 +1791,8 @@ html {
   position: sticky;
   top: 0;
   z-index: 3;
-  margin: -17px -17px 10px;
-  padding: 14px 17px 2px;
+  margin: calc(-1 * var(--pad)) calc(-1 * var(--pad)) 10px;
+  padding: 14px var(--pad) 2px;
   border-radius: 21px 21px 0 0;
   background: #fff;
 }
@@ -1844,8 +1872,8 @@ html {
 .looks {
   position: relative;
   gap: 7px;
-  margin: 0 -17px;
-  padding: 2px 17px 8px;
+  margin: 0 calc(-1 * var(--pad));
+  padding: 2px var(--pad) 8px;
 }
 #looks button,
 #sheetBody .looks button {
@@ -1871,6 +1899,16 @@ html {
 #titleTime {
   width: auto;
   margin: 0;
+}
+#shownNote {
+  margin-bottom: 12px;
+}
+#seconds:read-only {
+  color: var(--mute);
+  background: none;
+}
+#fixedLength {
+  padding: 10px 0;
 }
 #musicAdd label {
   position: relative;

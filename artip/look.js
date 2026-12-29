@@ -134,6 +134,12 @@ function behind(before, x, next, quotes) {
   const inside = quotes.some(([a, b]) => next.from > a && next.from < b) ? 6 : /[!-~]$/.test(x.shown) && /^[!-~]/.test(next.shown) ? 1 : 0
   return 1.7 + end + begin + inside
 }
+// The same for a text that was heard, which has no signs: what it costs to end a line before a place
+// in it. A place that is missing here lies inside a word. A clause often begins with who or when.
+export function seams(text) {
+  const list = atoms(text, (x) => x.length, 1)
+  return new Map(list.slice(1).map((x, k) => [x.from, list[k].after - (/^(?:[我你您他她它咱]|[今昨明每][天晚年]|现在)/.test(x.shown) && !list[k].leans ? .8 : 0)]))
+}
 // A word that is wider than the line is cut anywhere but before its last character.
 function fitting(list, most, wide) {
   return list.flatMap((x) => {
@@ -229,7 +235,8 @@ export function voiced(sound) {
       level[i] = Math.max(level[i], Math.sqrt(sum * 2 / step))
     }
   }
-  const loud = level.slice().sort()[Math.floor(n * .95)] || 0, said = level.map((x) => x > Math.max(.003, loud * .12) ? 1 : 0)
+  const order = level.slice().sort(), loud = order[Math.floor(n * .95)] || 0
+  const low = Math.max(.003, loud * .12, Math.min(loud * .3, 2 * order[Math.floor(n * .05)])), said = level.map((x) => x > low ? 1 : 0)
   for (let i = 1, last = -99; i < n; i++) {
     if (said[i] && i - last > 1 && i - last <= 7) said.fill(1, last + 1, i)
     if (said[i]) last = i

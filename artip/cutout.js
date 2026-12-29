@@ -282,10 +282,11 @@ export function cover(picture, width, height) {
   return canvas
 }
 // The network stays ready for a while, because one look at a room is mostly followed by another.
-let tool, idle, last
+// It works for one film at a time: whoever begins ends what is still being made for another one.
+let tool, idle, last, user
 function rest() {
   tool?.close()
-  tool = null
+  tool = user = null
 }
 // For one film: start() learns from some of its pictures where the person is, compose() puts one
 // after the other into the room. The same film, told by its name, needs to be looked at only once.
@@ -293,17 +294,22 @@ export function openScene(room, name, signal, progress) {
   const { width, height } = room, stage = openStage(width, height, room)
   only(rest)
   clearTimeout(idle)
-  if (!tool || tool.over) tool = openWorker()
-  const mine = tool
+  if (user || !tool || tool.over) {
+    rest()
+    tool = openWorker()
+  }
+  const mine = user = tool
   mine.progress = progress
   let film, spot = last?.name === name ? last.spot : null, fresh = true
-  signal.addEventListener('abort', rest)
-  const compose = async (picture) => {
+  const end = () => { if (tool === mine) rest() }
+  signal.addEventListener('abort', end)
+  // alone is for single pictures, which have nothing to do with the one before.
+  const compose = async (picture, alone = false) => {
     const { x, y, scale } = spot, share = picture.width / film.width // pictures to learn from are smaller
     const left = Math.max(0, Math.floor(-x / scale)), top = Math.max(0, Math.floor(-y / scale))
     const wide = Math.min(film.width, Math.ceil((width - x) / scale)) - left, high = Math.min(film.height, Math.ceil((height - y) / scale)) - top
     const crop = { x: left * share, y: top * share, width: wide * share, height: high * share }
-    const found = await mine.find(picture, crop, fresh)
+    const found = await mine.find(picture, crop, fresh || alone)
     fresh = false
     return stage.draw(picture, found, crop, { x: x + left * scale, y: y + top * scale, width: wide * scale, height: high * scale })
   }
@@ -322,9 +328,11 @@ export function openScene(room, name, signal, progress) {
       for await (const look of await first()) if (look) await compose(look.canvas)
     },
     close() {
-      signal.removeEventListener('abort', rest)
+      signal.removeEventListener('abort', end)
       stage.close()
-      if (tool === mine) idle = setTimeout(rest, 30000)
+      if (user !== mine) return
+      user = null
+      idle = setTimeout(rest, 30000)
     },
   }
 }

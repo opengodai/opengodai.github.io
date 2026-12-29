@@ -1,6 +1,8 @@
-import { review, severe, adopted, provenance } from './policy.js'
+import { review, severe, adopted, provenance, keptMark, textMark, markText, unmarked, another } from './policy.js'
+import { keep, follow, agree, keepPlace, lastPlace } from './keep.js'
+import { trouble, unreadable, uneven } from './trouble.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.9.2',
+  version = '0.10.0',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -57,19 +59,18 @@ const body = $('sheetBody'),
 let cleanup, cancelSpeech,
   token = 0,
   timer
+// It stands above an open sheet as well, and stays as long as it takes to read it.
 function toast(t) {
   clearTimeout(timer)
   $('toast').textContent = t
   $('toast').hidden = false
-  timer = setTimeout(() => ($('toast').hidden = true), 3500)
+  lift()
+  timer = setTimeout(() => ($('toast').hidden = true), Math.max(3500, 1500 + 160 * t.length))
 }
+const lift = () => ([...document.querySelectorAll('dialog[open]')].at(-1) || document.body).append($('toast'))
 function error(e) {
-  const msg =
-    e.name === 'QuotaExceededError'
-      ? '本机空间不足，请先备份并释放空间。'
-      // Safari keeps no files while somebody browses privately, and says so in English.
-      : /Blob\/File data/.test(e.message) ? '浏览器没有允许保存文件，多半是开了无痕浏览。请关闭无痕浏览，再重新打开这个页面。'
-      : e.message || String(e)
+  if (e.name === 'StaleDataError') hear() // the page shows what is true now
+  const msg = trouble(e)
   if (!sheet.open) return toast(msg)
   body.querySelector('.error')?.remove()
   const p = el('p', 'error', msg), bar = body.querySelector('.do')
@@ -91,13 +92,18 @@ function clearSheet() {
 function close() {
   clearSheet()
   sheet.close()
+  lift()
+  settle()
+  if (news) catchUp()
 }
 function show(title, ...items) {
   clearSheet()
   $('sheetTitle').textContent = title
   body.append(...items)
   if (!sheet.open) sheet.showModal()
+  lift()
   sheet.scrollTop = 0
+  settle()
   return token
 }
 sheet.oncancel = (e) => {
@@ -105,9 +111,11 @@ sheet.oncancel = (e) => {
   e.preventDefault()
   close()
 }
+// A phone may close it without asking, when its button back is pressed twice.
+sheet.onclose = () => { if (!sheet.open && body.firstChild) close() }
 $('close').onclick = close
 const ask = (title, text, fn) =>
-  show(title, el('p', 'meta', text), button('确认删除', fn, 'primary'))
+  show(title, el('p', '', text), el('div', 'split', button('取消', close, 'cancel'), button('确认删除', fn, 'primary danger')))
 const uid = () => crypto.randomUUID()
 let db,
   records = [],
@@ -115,6 +123,8 @@ let db,
   tab = 'ip',
   urls = new Map(),
   drafts = new Map(),
+  others = toneChannel('artip-records'),
+  news = false, // from another tab
   blocked = false
 const all = (kind) => records.filter((x) => x.kind === kind && !localToneRow(x)),
   get = (id) => records.find((x) => x.id === id),
@@ -126,6 +136,17 @@ const types = {
   video: ['视频', '拍摄'],
   music: ['配乐'], // added where a film is finished
 }
+// What the page has cut out or taken itself is called 原声 1 or 形象 2. Earlier versions wrote the
+// second and a time stamp into the name, and what AI makes has the model in it.
+function freshName(what, role, n = 1) {
+  while (records.some((x) => x.role === role && x.name === what + ' ' + n)) n++
+  return what + ' ' + n
+}
+const ownName = (file, role) => { const [, what] = /^(形象|录音|跟拍)-\d{13}\.\w+$/.exec(file) || []; return what ? freshName(what, role) : file }
+const nameOf = (x) => x.name.replace(/^(AI)?(形象|原声|录音|跟拍|生成|场景|视频|口播|配音)-.*?(\d{13})\.\w+$/, (_, ai, what, at) =>
+  (ai ? 'AI ' : '') + (what === '生成' ? '形象' : what) + ' ' + new Date(+at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))
+// A name that somebody gave needs an ending when the file is saved.
+const fileName = (x) => /\.[a-z]\w{1,4}$/i.test(x.name) ? x.name : x.name + '.' + (/\/(?:x-)?(\w+)/.exec(x.blob.type)?.[1].replace(/^quicktime$/, 'mov').replace(/^mpeg$/, 'mp3').replace(/^wave$/, 'wav') || 'mp4')
 // The rooms that can be put behind a person. The card for them is in backdrop.js.
 const rooms = { studio: '创作工作室', tea: '茶室', garden: '庭院月窗', ink: '水墨屏风', plain: '素雅白墙' }
 const roomName = (d) => rooms[d.backdrop] || (get(d.backdrop)?.backdrop ? '自己的图片' : '')
@@ -139,7 +160,7 @@ function dbOpen() {
       db.onversionchange = () => db.close()
       resolve()
     }
-    q.onerror = () => reject(q.error)
+    q.onerror = () => reject(q.error.name === 'VersionError' ? Error('ArtIP 已在别的页面更新，请刷新这个页面。') : q.error)
   })
 }
 // A guarded mutation runs synchronously in the read's success callback, while
@@ -147,7 +168,12 @@ function dbOpen() {
 function tx(mode, fn, mutate, signal) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted()
-    const t = db.transaction('local', mode)
+    let t
+    try { t = db.transaction('local', mode) } catch (err) {
+      // The browser has closed the library: Safari in the background, any browser when data were cleared.
+      if (err.name !== 'InvalidStateError') throw err
+      return dbOpen().then(() => tx(mode, fn, mutate, signal)).then(resolve, reject)
+    }
     const store = t.objectStore('local')
     let result, failure
     const abort = (err) => {
@@ -169,6 +195,7 @@ function tx(mode, fn, mutate, signal) {
     }
     t.oncomplete = () => {
       signal?.removeEventListener('abort', cancel)
+      if (mode === 'readwrite') others?.postMessage('changed')
       resolve(mutate ? result : result?.result)
     }
     try {
@@ -210,7 +237,7 @@ async function load() {
     }
 }
 function staleData() {
-  throw Object.assign(Error('本机内容已变化。请刷新后重新核对。'), { name: 'StaleDataError' })
+  throw Object.assign(Error('这里的内容刚刚有变化，已经重新载入。请核对后再试一次。'), { name: 'StaleDataError' })
 }
 function addMedia(role, batch, approval) {
   const prior = get(role)
@@ -293,7 +320,7 @@ function checkTone(reference, row) {
 }
 async function setTonePolicy(source, hash, previous, disabled, valid) {
   const id = toneKey(hash)
-  if (!valid() || source?.kind !== 'voice' || source.synthetic || typeof disabled !== 'boolean' ||
+  if (!valid() || !recorded(source) || typeof disabled !== 'boolean' ||
       (previous !== undefined && !validTonePolicy(previous, id)) ||
       disabled === (previous?.disabled ?? false)) staleData()
   // Media rows are append-only. Check the stored bytes, then compare the
@@ -316,8 +343,8 @@ async function setTonePolicy(source, hash, previous, disabled, valid) {
   }
   return next
 }
-function toneChannel() {
-  try { return new window.BroadcastChannel('artip-tone-policy') } catch { return null }
+function toneChannel(name = 'artip-tone-policy') {
+  try { return new window.BroadcastChannel(name) } catch { return null }
 }
 async function verifyToneUse(reference) {
   checkTone(reference, await tx('readonly', (s) => s.get(toneKey(reference.sha256))))
@@ -400,37 +427,25 @@ async function verifyApproval(approval) {
   }
   return tx('readonly', (s) => s.getAll(), (_, rows) => checkApproval(rows, approval))
 }
-// wave() writes a single LIST/INFO/ICMT after the float samples. Only inspect
-// that location, regardless of the file name or MIME type. No PCM scan.
+// Whether a sound says of itself that it comes from AI, whatever the name or the type of its file.
 async function markedVoice(blob) {
   if (!blob) staleData()
-  if (blob.size < 64) return false
-  const header = await blob.slice(0, 44).arrayBuffer()
-  const ascii = new TextDecoder('latin1')
-  const magic = ascii.decode(header)
-  if (magic.startsWith('ftyp', 4)) {
-    const { markedMP4 } = await import('/artip/render.js')
-    return markedMP4(blob)
-  }
-  if (!magic.startsWith('RIFF') || !magic.startsWith('WAVEfmt ', 8) ||
-      !magic.startsWith('data', 36)) return false
-  const at = 44 + new DataView(header).getUint32(40, true)
-  if (at + 20 >= blob.size) return false
-  const info = ascii.decode(await blob.slice(at, at + 4096).arrayBuffer())
-  if (!info.startsWith('LIST') || !info.startsWith('INFOICMT', 8)) return false
-  try { return JSON.parse(info.slice(20).split('\0')[0])?.AIGC?.Label === '1' }
-  catch { return false }
+  return (await import('/artip/render.js')).markedSound(blob)
 }
 // What a record keeps of a generated clip: the model's own numbers, and the
 // length and size of the file itself.
 function clipFacts(clip) {
   return { native: clip.native, clipSeconds: clip.seconds, frame: clip.width + ' × ' + clip.height }
 }
+// What the file of a film says about itself: its size, its pictures a second, and whether it has sound.
+const facts = new Map()
+async function factsOf({ id, blob }) {
+  if (!facts.has(id)) facts.set(id, await import('/artip/render.js').then((x) => x.filmFacts(blob)).catch(() => ({})))
+  return facts.get(id)
+}
 // A film has 30 pictures a second, footage from a phone often fewer. Told before the export.
-const rates = new Map()
-async function slowNote({ id, blob, design }) {
-  if (!rates.has(id)) rates.set(id, await import('/artip/render.js').then((x) => x.frameRate(blob)).catch(() => 0))
-  const rate = rates.get(id)
+async function slowNote(film) {
+  const { fps: rate } = await factsOf(film), { design } = film
   return rate && rate < 29.5 ? (design ? '这段 AI 画面' : '原片') + '是 ' + +rate.toFixed(1) + ' 帧/秒，成片是 30 帧/秒，会重复一部分画面补足，动作不会比原来更流畅。' : ''
 }
 // Whether a file shows a generated picture. For a clip the answer holds what the
@@ -438,27 +453,26 @@ async function slowNote({ id, blob, design }) {
 // frame of recorded footage with an AI voice.
 async function generatedMedia({ kind, name, blob }) {
   if (kind !== 'video') return /^AI(生成|场景)-/.test(name)
-  let reader
-  try { reader = await import('/artip/render.js') }
-  catch { throw Error('处理组件没有载入。请确认网络或本机工作室正常后重试，仍不行请刷新页面。') }
-  return reader.generatedClip(blob).catch(() => null) // left to the checks that every video passes
+  return (await reader()).generatedClip(blob).catch(() => null) // left to the checks that every video passes
 }
+const reader = () => import('/artip/render.js').catch(() => { throw Error('处理组件没有载入。请确认网络或本机工作室正常后重试，仍不行请刷新页面。') })
 // Earlier versions kept generated pictures without a mark in the record, in the
 // file or in both. Each is marked once.
 async function markOldPictures() {
   const old = []
   for (const x of all('image').filter((x) => /^AI(生成|场景)-/.test(x.name))) {
-    // The app's own mark stands right behind the header of a PNG file.
-    const open = x.blob.type === 'image/png' && await x.blob.slice(37, 45).text().catch(() => '') !== 'iTXtAIGC'
+    // The app's own mark stands right behind the header of a PNG file. Earlier versions named it AIGC.
+    const open = x.blob.type === 'image/png' && !/^iTXt(XML:|AIGC)$/.test(await x.blob.slice(37, 45).text().catch(() => ''))
     if (!x.design || open) old.push(x)
   }
   if (!old.length) return
-  const { markPNG, markedPNG } = await import('/artip/render.js')
+  const { markPicture } = await import('/artip/render.js')
   for (const x of old) {
     let blob = x.blob
     try {
-      if (!(await markedPNG(blob))) blob = new File([await markPNG(blob)], x.name, { type: blob.type })
-    } catch { /* Converted to another format: only the record can be marked. */ }
+      const marked = await markPicture(blob)
+      if (marked !== blob) blob = new File([marked], x.name, { type: marked.type })
+    } catch { /* It cannot be read: only the record can be marked. */ }
     if (x.design && blob === x.blob) continue
     const marked = await tx('readwrite', (s) => s.get(x.id), (s, row) => {
       if (!row || recordMetadata(row) !== recordMetadata(x)) return
@@ -475,8 +489,10 @@ async function requireRecording(blob) {
   if (await markedVoice(blob))
     throw Error('文件带有生成合成标识。请从原角色的声音库选用，或按当前文案重新配音。')
 }
+// A real voice, and none that was made by AI here or elsewhere.
+const recorded = (x) => x?.kind === 'voice' && !x.synthetic && !x.design
 function isRecording(source, role, ref) {
-  return source?.kind === 'voice' && !source.synthetic && source.role === role &&
+  return recorded(source) && source.role === role &&
     source.created === ref.created && source.id === ref.id
 }
 async function recordingDigest(blob) {
@@ -557,14 +573,14 @@ function remove(item) {
   const matches = (x) => !localToneRow(x) && (x.id === item.id || x.role === item.id)
   const confirmed = records.filter(matches)
   const films = pendingFilms().filter((j) => j.role === item.id)
+  const number = (kind) => confirmed.filter((x) => x.kind === kind).length, used = all('job').filter((j) => [j.visual, ...['speaker', 'music', 'backdrop'].map((k) => j.recipe?.[k])].includes(item.id)).length
+  const gone = [[number('job'), ' 条成片'], [saved(item).length, ' 份草稿'], [+!!drafts.get(item.id)?.script.trim(), ' 份没写完的文案'], [number('video'), ' 段视频'],
+    [number('image'), ' 张图片'], [number('voice'), ' 段声音'], [number('music'), ' 首配乐'], [films.length, ' 条旧任务记录']].filter(([n]) => n).map((x) => x.join('')).join('、')
   ask(
-    '删除本机内容',
-    item.name +
-      ' · 将删除 ' +
-      confirmed.length +
-      ' 条本机记录' +
-      (films.length ? '及 ' + films.length + ' 条旧任务记录' : '') +
-      '，包括关联内容，无法撤销。请先导出需要的文件。',
+    '删除' + (item.kind === 'role' ? '角色「' + item.name + '」' : item.kind === 'job' ? '成片' : '素材'),
+    (item.kind === 'role' ? gone ? '一起删除的有 ' + gone + '。' : '这个角色下面还没有内容。'
+      : '只删除“' + nameOf(item) + '”。' + (item.kind === 'job' ? '它的素材和草稿会留下。' : used ? '用它做的 ' + used + ' 条成片会留下，改稿再做时要另选素材。' : '')) +
+      '删除后不能恢复，需要的文件请先保存。',
     async () => {
       await deleteSnapshot(confirmed, matches)
       drafts.delete(item.id)
@@ -577,6 +593,7 @@ function remove(item) {
       await load()
       close()
       draw()
+      toast('已删除')
     },
   )
 }
@@ -597,6 +614,7 @@ function media(kind, url, name = '', visual) {
   if (kind === 'image') m.alt = name
   else {
     m.controls = true
+    m.controlsList?.add('nodownload') // the buttons of the page write the marks into what they save
     m.preload = 'metadata'
     m.playsInline = true
     const cover = kind === 'job' && get(visual)
@@ -607,6 +625,16 @@ function media(kind, url, name = '', visual) {
   m.src = url
   return m
 }
+// A picture by AI is shown large as the copy that says so: every browser lets people save what they see.
+function stamped(blob, name) {
+  const m = Object.assign(el('img'), { alt: name })
+  import('/artip/render.js').then((x) => x.stampPicture(blob)).then((copy) => {
+    m.src = URL.createObjectURL(copy)
+    urls.set(uid(), { url: m.src, version: null }) // given back by the next load()
+  }).catch(() => { if (m.isConnected) error(Error('这张图片无法读取，请换一张。')) })
+  return m
+}
+const mediaOf = (x) => x.kind === 'image' && x.design ? stamped(x.blob, x.name) : media(x.kind, src(x), x.name, x.visual || x.recipe?.visual)
 function download(url, name, text = '保存到文件') {
   const a = el('a', 'primary', text)
   a.href = url
@@ -617,12 +645,12 @@ function download(url, name, text = '保存到文件') {
 // in its data.
 async function takeOut(file, kind, name, signal, note) {
   let copy = file
-  if (kind === 'voice') copy = await toneMark(file)
+  if (['voice', 'music'].includes(kind)) copy = await toneMark(file)
   else {
     const { stampPicture, stampClip } = await import('/artip/render.js')
     copy = kind === 'image' ? await stampPicture(file) : await stampClip(file, signal, note)
   }
-  const url = URL.createObjectURL(copy), link = download(url, name.replace(kind === 'image' ? /\.\w+$/ : /$^/, '.png'))
+  const url = URL.createObjectURL(copy), link = download(url, name.replace(/\.\w+$/, { image: '.png', voice: '.wav', music: '.wav' }[kind] || '$&'))
   body.append(link)
   try { link.click() } finally { link.remove() }
   setTimeout(() => URL.revokeObjectURL(url), 60000)
@@ -641,17 +669,28 @@ function takeButton(file, kind, name, label = '保存到文件') {
   return take
 }
 // AI in the rhythm of short and long tones, behind the voice: GB 45438-2025, 5.3. The files of
-// wave() are 32 bit float with a tag behind the samples.
+// wave() keep their samples as they are, 32 bit float. Another file is read first.
 async function toneMark(file) {
-  const head = new DataView(await file.slice(0, 44).arrayBuffer()), rate = head.getUint32(24, true), channels = head.getUint16(22, true), end = 44 + head.getUint32(40, true)
-  if (head.getUint16(20, true) !== 3) return file
+  const { soundTag, samplesOf } = await import('/artip/render.js'), head = new DataView(await file.slice(0, 44).arrayBuffer())
+  const { samples: old, rate, channels } = head.getUint32(36) === 0x64617461 && head.getUint16(20, true) === 3
+    ? { samples: new Float32Array(await file.slice(44, 44 + head.getUint32(40, true)).arrayBuffer()), rate: head.getUint32(24, true), channels: head.getUint16(22, true) } : await samplesOf(file)
   const tones = [[.35, 0], [.12, 1], [.12, 0], [.36, 1], [.36, 0], [.12, 1], [.12, 0], [.12, 1], [.2, 0]], more = []
   for (const [seconds, loud] of tones) for (let i = 0, n = Math.round(seconds * rate); i < n; i++)
     for (let c = 0; c < channels; c++) more.push(loud * .16 * Math.min(1, i / 200, (n - i) / 200) * Math.sin(2 * Math.PI * 880 * i / rate))
-  const old = new Float32Array(await file.slice(44, end).arrayBuffer()), all = new Float32Array(old.length + more.length)
+  const all = new Float32Array(old.length + more.length)
   all.set(old)
   all.set(more, old.length)
-  return wave(all, rate, channels, true, new TextDecoder().decode(await file.slice(end + 20).arrayBuffer()).replace(/\0+$/, '') || undefined)
+  return wave(all, rate, channels, true, keptMark(await soundTag(file)))
+}
+// Whether what is heard in a finished film comes from AI. The mark of the film may also stand for its
+// picture or its text. Of material that is gone nobody can tell, so the mark counts.
+async function heardFromAI({ recipe, visual, master }) {
+  if (!(await markedVoice(master))) return false
+  for (const id of [recipe.speaker === 'original' ? visual : recipe.speaker, recipe.music]) {
+    const x = id && get(id)
+    if (x ? x.synthetic || x.design || await markedVoice(x.blob) : id && id !== 'mute' && !id.startsWith('loop:')) return true
+  }
+  return false
 }
 async function listenMaster(x, withPicture = false) {
   const key = show(withPicture ? '母带同步回看' : '无损母带',
@@ -659,12 +698,12 @@ async function listenMaster(x, withPicture = false) {
   const controller = new AbortController()
   const { signal } = controller
   const valid = () => key === token && !signal.aborted
-  let player, url
+  let player, url, copy
   const leave = () => { if (valid()) close() }
   const release = () => {
     controller.abort()
     player?.pause()
-    if (url) URL.revokeObjectURL(url)
+    for (const x of [url, copy]) if (x) URL.revokeObjectURL(x)
     url = undefined
   }
   cleanup = release
@@ -691,7 +730,7 @@ async function listenMaster(x, withPicture = false) {
   }
   try {
     const job = await verify()
-    const marked = await markedVoice(job.master)
+    const marked = await markedVoice(job.master), toned = await heardFromAI(job)
     if (!valid()) return
     url = URL.createObjectURL(job.master)
     player = media('voice', url)
@@ -717,11 +756,13 @@ async function listenMaster(x, withPicture = false) {
       el('p', 'tip', note +
         '这是成片压缩前的混音，保留了剪辑、音量调整和尾部留白。'),
       player,
-      el('p', 'tip', 'WAV · 32 位浮点 · ' + (x.master.size / 1048576).toFixed(2) + ' MB'),
+      el('p', 'tip', 'WAV · 32 位浮点 · ' + (x.master.size / 1048576).toFixed(2) + ' MB' + (toned ? '。保存的文件结尾有一段提示音，表示声音由 AI 合成。' : '')),
       button('保存 WAV 母带', async () => {
         await verify()
         if (!valid()) return
-        const link = download(url, 'ArtIP-' + x.created + '.wav')
+        copy ||= toned && URL.createObjectURL(await toneMark(job.master))
+        if (!valid()) return URL.revokeObjectURL(copy)
+        const link = download(copy || url, 'ArtIP-' + x.created + '.wav')
         link.verifyExport = snapshot
         body.append(link)
         try { link.click() } finally { link.remove() }
@@ -785,14 +826,14 @@ async function toneSettings(source) {
       button('返回', () => { if (valid()) details(source) }),
     )
   } catch (err) {
-    if (key === token) body.replaceChildren(el('p', 'error', err.message))
+    if (key === token) body.replaceChildren(el('p', 'error', trouble(err)))
   }
 }
 
 function details(x) {
-  const m = media(x.kind, src(x), x.name, x.visual || x.recipe?.visual)
-  show(x.kind === 'job' ? '我的作品' : x.backdrop ? '背景' : x.goods ? '商品' : types[x.kind][0], el('p', '', x.name), m)
-  if (x.kind === 'voice' && !x.synthetic && x.blob.size <= 24 * 1024 * 1024)
+  const m = mediaOf(x)
+  show(x.kind === 'job' ? '我的作品' : x.backdrop ? '背景' : x.goods ? '商品' : types[x.kind][0], el('p', '', nameOf(x)), m)
+  if (recorded(x) && x.blob.size <= 24 * 1024 * 1024)
     body.append(button('音色使用设置', () => toneSettings(x)))
   if (x.kind === 'job')
     body.append(el('p', 'tip', x.metrics || ''), el('p', 'tip', x.script))
@@ -804,12 +845,28 @@ function details(x) {
       button('暂停并提取当前帧为形象', () => frame(m, x)),
     )
   if (x.design)
-    body.append(el('p', 'tip', 'AI 生成画面，不是真实拍摄。保存到文件时，画面左上角会写上“AI 生成”。'),
+    body.append(el('p', 'tip', x.kind === 'voice' || x.kind === 'music' ? (x.kind === 'voice' ? 'AI 合成的声音，不是录音。' : 'AI 生成的音乐。') + '保存到文件时，结尾会加一段提示音。' : 'AI 生成画面，不是真实拍摄。保存到文件时，画面左上角会写上“AI 生成”。'),
       ...(x.native ? [el('p', 'meta', '模型原始输出 · ' + x.native)] : []))
   body.append(
-    x.design || x.synthetic ? takeButton(x.blob, x.kind, x.name) : download(src(x), x.kind === 'job' ? 'ArtIP-' + x.created + '.mp4' : x.name),
+    x.design || x.synthetic ? takeButton(x.blob, x.kind, fileName(x)) : download(src(x), x.kind === 'job' ? 'ArtIP-' + x.created + '.mp4' : fileName(x)),
+    ...(x.kind === 'job' ? [] : [button('改名', () => renameSheet(x))]),
     button('删除', () => remove(x), 'danger'),
   )
+}
+function renameSheet(x) {
+  const f = textField(nameOf(x), '输入名称')
+  show('改名', f, button('保存', async () => {
+    const name = f.value.trim()
+    if (!name) throw Error('请输入名称。')
+    await tx('readwrite', (s) => s.get(x.id), (s, row) => {
+      if (recordMetadata(row) !== recordMetadata(x)) staleData()
+      s.put({ ...row, name })
+    })
+    await load()
+    draw()
+    details(get(x.id))
+  }, 'primary'))
+  f.focus()
 }
 async function frame(m, source) {
   m.pause()
@@ -858,11 +915,13 @@ function roleForm(edit = false, after) {
           all('role').some((x) => x.name === name && x.id !== role?.id)
         )
           throw Error('请输入未使用的角色名称')
+        const now = role && all('role').find((x) => x.id === role.id) // another tab may have changed it
+        if (role && !now) staleData()
         const item = {
           id: uid(),
           kind: 'role',
           created: Date.now(),
-          ...role,
+          ...now,
           name,
         }
         const pending = !current() ? drafts.get(undefined) : null
@@ -870,7 +929,7 @@ function roleForm(edit = false, after) {
           if (rows.some((x) => x.kind === 'role' && x.name === name && x.id !== item.id))
             staleData()
           if (role) {
-            if (JSON.stringify(rows.find((x) => x.id === item.id)) !== JSON.stringify(role)) staleData()
+            if (JSON.stringify(rows.find((x) => x.id === item.id)) !== JSON.stringify(now)) staleData()
             s.put(item)
           } else s.add(item)
         })
@@ -972,6 +1031,12 @@ function captureScope(dispose) {
 function stopTracks(stream) {
   stream?.getTracks().forEach((t) => t.stop())
 }
+// The one question about a picture or a film that is brought in. A file that carries the mark has answered it.
+const byItself = '文件里带有 AI 生成标识。'
+function madeTick(change) {
+  const box = Object.assign(el('input'), { type: 'checkbox', onchange: change }), node = el('div', 'choice', el('label', '', box, '这是 AI 生成的'))
+  return { box, node, say(why) { box.checked = true; node.append(el('small', '', why)) } }
+}
 function add(kind, file, source, design) {
   if (kind === 'video' && file && !source) return importMovie(file)
   const [name, action] = types[kind],
@@ -989,7 +1054,7 @@ function add(kind, file, source, design) {
     row.append(button('开始录音', record, 'small dark'))
   else row.append(picker(action, accept, true, (f) => add(kind, f)))
   if (file && (!file.size || !file.type.startsWith(accept.slice(0, -1)) || file.type.includes('svg')))
-    throw Error('请选择有效的' + name + '文件')
+    throw Error(unreadable(kind, file.name))
   show(
     design ? '核对 AI 图片' : '添加' + name,
     ...(design ? [] : [row, el('p', 'tip', '导入时只保存到本机。请选择已获授权的素材。')]),
@@ -1009,14 +1074,24 @@ function add(kind, file, source, design) {
     owner: preview.owner, inputs: source ? [source] : [], signal: controller?.signal,
     valid: () => preview.valid() && JSON.stringify(d) === snapshot,
   }
-  const m = media(kind, url, file.name)
+  const m = design ? stamped(file, file.name) : media(kind, url, file.name)
   m.onerror = () => {
-    if (body.contains(m)) error(Error('此浏览器无法预览，请换用可播放的文件。'))
+    if (!body.contains(m)) return
+    // What cannot be shown or heard here cannot be used either, so it is not kept.
+    add(kind)
+    error(Error(unreadable(kind, file.name)))
   }
   if (design) body.append(el('p', 'tip', design.note))
+  const made = kind === 'image' && !source && !design && madeTick()
+  const known = made && reader().then(async (x) => {
+    if (await x.markedPicture(file).catch(() => false)) made.say(byItself)
+    else if (await generatedMedia({ kind, name: file.name })) made.say('文件名是 ArtIP 给 AI 图片起的。')
+  })
+  if (made) known.catch(() => {}) // said when it is saved
   body.append(
     m,
-    el('p', 'meta', file.name),
+    el('p', 'meta', ownName(file.name, role)),
+    ...(made ? [made.node] : []),
     button(
       '保存到「' + current().name + '」',
       async () => {
@@ -1024,7 +1099,7 @@ function add(kind, file, source, design) {
         const item = {
           id: uid(),
           role,
-          name: file.name,
+          name: ownName(file.name, role),
           kind,
           created: Date.now(),
           blob: file,
@@ -1032,13 +1107,15 @@ function add(kind, file, source, design) {
         }
         try {
           if (design) {
-            const { markPNG, markedPNG } = await import('/artip/render.js')
-            if (!(await markedPNG(file)))
-              item.blob = new File([await markPNG(file)], file.name, { type: file.type })
+            const marked = await (await import('/artip/render.js')).markPicture(file)
+            item.blob = new File([marked], file.name, { type: marked.type })
             if (!approval.valid()) return
-          } else if (kind === 'image' && await generatedMedia(item)) item.design = true
+          } else if (made) {
+            await known
+            if (made.box.checked) item.design = true
+          }
           if (kind === 'voice') {
-            await requireRecording(file)
+            if (await markedVoice(file)) item.design = true
             if (!approval.valid()) return
           }
           if (source) await verifyVideoSource(source, approval.valid)
@@ -1069,7 +1146,7 @@ function add(kind, file, source, design) {
           if (!get(d.speaker)) d.speaker = 'original'
         }
         draw()
-        toast('已保存到本机')
+        toast(kind === 'voice' && item.design ? '已保存。这是 AI 合成的声音，用它导出的成片会写明' : '已保存到本机')
       },
       'primary',
     ),
@@ -1094,16 +1171,13 @@ function wave(samples, rate, channels = 1, synthetic = false, tag) {
   v.setUint32(40, samples.byteLength, true)
   const parts = [buf, samples]
   if (synthetic) {
-    const data = new TextEncoder().encode((tag ?? provenance()) + '\0')
-    const header = new Uint8Array(20 + data.length + (data.length % 2))
-    const view = new DataView(header.buffer)
-    header.set(new TextEncoder().encode('LIST'))
-    view.setUint32(4, header.length - 8, true)
-    header.set(new TextEncoder().encode('INFOICMT'), 8)
-    view.setUint32(16, data.length, true)
-    header.set(data, 20)
-    parts.push(header)
-    v.setUint32(4, 36 + samples.byteLength + header.length, true)
+    // WAV has a chunk of its own for the hidden mark: TC260-PG-202510A, 6.1.1.
+    const data = new TextEncoder().encode(tag ?? provenance()), mark = new Uint8Array(8 + data.length + data.length % 2)
+    mark.set(new TextEncoder().encode('AIGC'))
+    new DataView(mark.buffer).setUint32(4, data.length, true)
+    mark.set(data, 8)
+    parts.push(mark)
+    v.setUint32(4, 36 + samples.byteLength + mark.length, true)
   }
   return new File(parts, '录音-' + Date.now() + '.wav', { type: 'audio/wav' })
 }
@@ -1249,7 +1323,7 @@ function ipPage() {
             el(
               'span',
               '',
-              x.name,
+              nameOf(x),
               el(
                 'small',
                 '',
@@ -1291,32 +1365,35 @@ const fields = [
   'loudness',
 ]
 function draft() {
-  if (!drafts.has(active))
-    drafts.set(active, {
-      script: '',
-      visual: undefined,
-      director: '',
-      scene: '',
-      camera: '',
-      tone: '',
-      light: '',
-      props: '',
-      font: 'clean',
-      place: 'auto',
-      outfit: '',
-      motion: '',
-      expression: '',
-      orientation: 'portrait',
-      seconds: '10',
-      speaker: '',
-      reference: '',
-      title: '',
-      titleTime: 'all',
-      music: '',
-      loudness: 'mid',
-    })
+  if (!drafts.has(active)) drafts.set(active, blank())
   return drafts.get(active)
 }
+const blank = (kept) => ({
+  script: '',
+  visual: undefined,
+  director: '',
+  scene: '',
+  camera: '',
+  tone: '',
+  light: '',
+  props: '',
+  font: 'clean',
+  place: 'auto',
+  outfit: '',
+  motion: '',
+  expression: '',
+  orientation: 'portrait',
+  seconds: '10',
+  speaker: '',
+  reference: '',
+  title: '',
+  titleTime: 'all',
+  music: '',
+  loudness: 'mid',
+  ...(kept && keptRow(kept)),
+})
+// All of a draft that is worth keeping.
+const keptRow = ({ undo, shapes, ...d }) => ({ ...editSettings(d), undo, shapes })
 function select(id, items, value) {
   const f = $(id)
   f.replaceChildren(...items.map(([key, label]) => new Option(label, key)))
@@ -1365,6 +1442,30 @@ function startShape(d, x) {
   d.shapes = { own: d.orientation, clip: shape, of: x.id }
   d.orientation = shape
 }
+// A film shows one of its pictures where it is chosen. It is drawn once, one film after the other.
+const posters = new Map()
+let drawing = Promise.resolve()
+function poster(x) {
+  if (posters.has(x.id)) return posters.get(x.id)
+  const small = Object.assign(el('canvas'), { width: 150, height: 176 })
+  posters.set(x.id, small)
+  drawing = drawing.then(async () => {
+    const { stills } = await import('/artip/render.js')
+    for await (const { canvas: big } of stills(x.blob, [.1])) {
+      const share = Math.max(150 / big.width, 176 / big.height), w = big.width * share, h = big.height * share
+      small.getContext('2d').drawImage(big, (150 - w) / 2, (176 - h) * .2, w, h)
+    }
+  }).catch(() => {}) // it keeps its name
+  return small
+}
+// A film without sound becomes 无声 by itself, so that it does not stop the export in the end.
+async function hush(d) {
+  const film = get(d.visual), { sound } = await factsOf(film)
+  if (sound !== false || draft() !== d || d.visual !== film.id || d.speaker !== 'original') return
+  d.speaker = 'mute'
+  draw()
+  toast('这段视频没有声音，已改成无声。要有人说话，请在“角色”里录音或导入声音。')
+}
 function creation() {
   const d = draft(),
     images = assets('image'),
@@ -1397,9 +1498,7 @@ function creation() {
   $('portraitList').replaceChildren(
     ...list.map((x) => {
       const b = button(
-        x.kind === 'image'
-          ? media(x.kind, src(x), x.name)
-          : x.design ? 'AI 视频 ' + (clips.indexOf(x) + 1) : '视频 ' + (videos.indexOf(x) + 1),
+        x.kind === 'image' ? media(x.kind, src(x), x.name) : poster(x),
         () => {
           if (d.visual !== x.id) {
             delete d.cuts
@@ -1412,9 +1511,11 @@ function creation() {
           d.reference = x.kind === 'video' ? x.id : ''
           creation()
         },
-        x.kind === 'image' ? 'pic' : 'video',
+        'pic',
       )
-      b.setAttribute('aria-label', x.name)
+      // The name of a file says little. One that somebody gave says what it is.
+      if (x.kind === 'video') b.append(el('small', '', !/\.\w{2,4}$/.test(x.name) ? x.name : x.design ? 'AI 视频 ' + (clips.indexOf(x) + 1) : '视频 ' + (videos.indexOf(x) + 1)))
+      b.setAttribute('aria-label', nameOf(x))
       b.setAttribute('aria-pressed', d.visual === x.id)
       return b
     }),
@@ -1425,12 +1526,13 @@ function creation() {
   )
   const isMovie = get(d.visual)?.kind === 'video'
   const isOriginal = isMovie && !get(d.visual).design
+  if (isOriginal && d.speaker === 'original') hush(d)
   const originalFile = $('originalFile')
   originalFile.replaceChildren()
   if (isMovie) {
     const source = get(d.visual)
-    originalFile.append(isOriginal ? download(src(source), source.name, '保存原始视频和同期声 · 不应用剪辑')
-      : takeButton(source.blob, 'video', source.name, '保存 AI 生成的视频 · 不应用剪辑'))
+    originalFile.append(isOriginal ? download(src(source), fileName(source), '保存原始视频和同期声 · 不应用剪辑')
+      : takeButton(source.blob, 'video', fileName(source), '保存 AI 生成的视频 · 不应用剪辑'))
   }
   $('editMode').textContent = !d.visual
     ? '请在角色页选择已授权的画面。'
@@ -1450,7 +1552,7 @@ function creation() {
     'speaker',
     [
       ...(isOriginal ? [['original', '使用原视频声音']] : isMovie && get(d.visual).talk ? [['original', '使用口播视频的声音']] : []),
-      ...voices.map((x) => [x.id, x.name]),
+      ...voices.map((x) => [x.id, nameOf(x)]),
       ['mute', '无声 · 仅字幕'],
     ],
     d.speaker,
@@ -1460,7 +1562,7 @@ function creation() {
   )
   d.reference = select(
     'reference',
-    [['', '选择参考视频（可选）'], ...[...videos, ...clips].map((x) => [x.id, x.name])],
+    [['', '选择参考视频（可选）'], ...[...videos, ...clips].map((x) => [x.id, nameOf(x)])],
     d.reference,
   )
   const v = get(d.reference),
@@ -1497,15 +1599,19 @@ function creation() {
 const backdropCard = () => { import('/artip/backdrop.js').then((x) => x.open(kit)).catch(() => {}) }
 for (const k of fields)
   $(k).oninput = () => {
-    if (k === 'script') remember(draft())
+    if (k === 'script') typed(draft(), $(k).value)
     if (k === 'orientation') delete draft().shapes // chosen by hand, so it stays
     draft()[k] = $(k).value
     checkpoints(draft())
     if (k === 'reference' || k === 'speaker') creation()
   }
-$('rolePicker').onchange = () => {
-  if (active !== $('rolePicker').value) cancelSpeech?.()
-  active = $('rolePicker').value
+$('rolePicker').onchange = async () => {
+  const to = $('rolePicker').value
+  if (active !== to) cancelSpeech?.()
+  try {
+    await takeText(active, to)
+    active = to
+  } catch (err) { error(err) }
   draw()
 }
 async function shoot() {
@@ -1633,7 +1739,7 @@ async function generate() {
     throw Error('所选音轨不可用，请重新选择或明确选择无声。')
   const clip = visual.kind === 'video' && visual.design, dumb = clip && !visual.talk
   if (!d.script.trim() && !(d.font === 'off' && visual.kind === 'video' && (d.speaker === (dumb ? 'mute' : 'original') || (d.speaker === 'mute' && d.music))))
-    throw Error('请填写文案，或选择' + (dumb ? '无声' : '原视频声音') + '并关闭字幕。')
+    throw Error('请填写文案。没有文案时，请关闭字幕，并' + (dumb ? '选择无声。' : '保留原声或加上配乐。'))
   if (
     (!d.cuts && !Number.isInteger(+d.seconds)) ||
     +d.seconds < 1 ||
@@ -1690,9 +1796,8 @@ async function generate() {
     const { render } = await import('/artip/render.js')
     const tune = d.music && await (await import('/artip/music.js')).tuneOf(song || d.music, d.loudness)
     if (key !== token) return
-    if (audio?.kind === 'voice') {
-      if (!audio.synthetic) await requireRecording(audio.blob)
-      else if (await voiceBinding(audio) !== audio.binding) staleData()
+    if (audio?.synthetic) {
+      if (await voiceBinding(audio) !== audio.binding) staleData()
       if (reference) {
         const blob = get(reference.id)?.blob
         await requireRecording(blob)
@@ -1702,7 +1807,7 @@ async function generate() {
     await verify()
     if (key !== token) return
     const scene = d.backdrop ? await (await import('/artip/backdrop.js')).scene(kit, d, signal.signal, (text) => { status.textContent = text }) : undefined
-    const { blob: result, metrics, master } = await render({
+    const { blob: result, metrics, master, generated } = await render({
       wave,
       visual,
       audio,
@@ -1742,7 +1847,7 @@ async function generate() {
       status.textContent = '正在核对成片与无损母带…'
       x.master = master
       x.masterSeal = await masterBinding(x, approval.valid)
-      if ((d.ai || visual.design || audio?.synthetic || scene) && !(await markedVoice(master)))
+      if (generated && !(await markedVoice(master)))
         throw Error('母带缺少生成合成标识，未保存。')
       if (!approval.valid()) staleData()
     }
@@ -1785,18 +1890,21 @@ async function generate() {
     } catch (err) {
       if (!ownsEditor()) return
       if (err.name === 'StaleDataError') throw err
-      await verify()
+      // What is finished is offered also when the library cannot even be read.
+      const still = () => verify().catch((no) => { if (no.name === 'StaleDataError') throw no })
+      await still()
       if (key !== token) return
       // The source may be withdrawn after the storage error, while waiting
       // for the user's click, or while Android is choosing a destination.
       const rescue = (label, file, name) => button(label, async () => {
         if (key !== token) return
         try {
-          await verify()
+          await still()
           if (key !== token) return
-          if (!fallbacks.has(file)) fallbacks.set(file, URL.createObjectURL(file))
+          if (!fallbacks.has(file)) fallbacks.set(file, URL.createObjectURL(file === master && await heardFromAI(x) ? await toneMark(file) : file))
+          if (key !== token) return URL.revokeObjectURL(fallbacks.get(file))
           const link = download(fallbacks.get(file), name)
-          link.verifyExport = verify
+          link.verifyExport = still
           if (reference) link.verifyPart = () => verifyToneUse(reference)
           body.append(link)
           try { link.click() } finally { link.remove() }
@@ -1810,6 +1918,7 @@ async function generate() {
       if (master) body.append(rescue('另存未保存的 WAV 母带', master, 'ArtIP.wav'))
       throw err
     }
+    filmDone(visual.id)
     // A completed commit survives dismissal. Its reload does not authorize
     // changing the current page, selection or a draft edited in the meantime.
     if (!approval.valid()) {
@@ -1819,12 +1928,13 @@ async function generate() {
     $('filter').value = ''
     close()
     go('works')
-    toast(d.ai || visual.design || audio?.synthetic || scene ? '成片已保存。发布时请勾选“内容由 AI 生成”'
+    toast(generated ? '成片已保存。发布时请勾选“内容由 AI 生成”'
       : master ? '视频和 WAV 母带已保存在本机' : '视频已保存在本机')
   } catch (err) {
     if (ownsEditor()) {
       status.textContent = '生成未完成'
       progress.remove()
+      if (err.name !== 'QuotaExceededError') hint.remove() // it speaks of what is being made
       error(err)
     }
   }
@@ -2018,7 +2128,7 @@ async function agnesModelSheet() {
     )
   } catch (e) {
     if (key !== token) return
-    show('Agnes 模型', el('p', 'error', e instanceof TypeError ? '本机工作室没有回应，请检查它是否仍在运行。' : e.message),
+    show('Agnes 模型', el('p', 'error', e instanceof TypeError ? '本机工作室没有回应，请检查它是否仍在运行。' : trouble(e)),
       button('返回账号设置', settings))
   }
 }
@@ -2041,7 +2151,7 @@ async function prepareBackup() {
         latest.some((x, i) => recordMetadata(x) !== recordMetadata(snapshot[i]))) staleData()
     backup(snapshot)
   } catch (err) {
-    if (valid()) body.replaceChildren(el('p', 'error', err.message),
+    if (valid()) body.replaceChildren(el('p', 'error', trouble(err)),
       el('p', 'tip', '无法完整备份。请保留已有的备份和原件。'),
       picker('从备份恢复', '.artip', false, restore))
   }
@@ -2219,11 +2329,12 @@ async function restore(file) {
       }
       item.role = role
       item.blob = file.slice(offset, offset + size, mime)
+      if (row.design === true && kind !== 'job') item.design = true // made by AI here or elsewhere
       if (['image', 'video'].includes(kind)) {
         // Earlier versions drop the flag of a clip but not the mark in its file.
         const clip = await generatedMedia(item)
         if (key !== token) return
-        if (row.design === true || clip) item.design = true
+        if (clip) item.design = true
         if (kind === 'image') for (const use of ['backdrop', 'goods']) if (row[use] === true) item[use] = true
         if (kind === 'video' && item.design && row.example === true) item.example = true
         if (kind === 'video' && item.design && row.talk === true) Object.assign(item, { talk: true, parts: spokenParts(row.parts), ...(['sit', 'stand'].includes(row.pose) ? { pose: row.pose } : {}), ...askedFor(row.made) })
@@ -2259,8 +2370,8 @@ async function restore(file) {
             item.binding = await voiceBinding(item)
             if (item.binding !== row.binding) invalid()
           }
-        } else if (marked || script !== undefined || row.origin !== undefined ||
-                   row.binding !== undefined) invalid()
+        } else if (script !== undefined || row.origin !== undefined || row.binding !== undefined) invalid()
+        else if (marked) item.design = true
       }
       offset += size
       if (withMaster) {
@@ -2320,6 +2431,7 @@ async function restore(file) {
     return count
   })
   await load()
+  await takeText(undefined, active) // typed before there was a role
   if (key !== token) return
   close()
   draw()
@@ -2347,7 +2459,7 @@ function pickMovie() {
   for (const x of all('video').filter((v) => !v.design && get(v.role)?.kind === 'role'))
     body.append(
       button(
-        get(x.role).name + ' · ' + x.name,
+        get(x.role).name + ' · ' + nameOf(x),
         () => movieForm(x.blob, x),
         'entry',
       ),
@@ -2405,7 +2517,7 @@ async function sampleOriginal(player, signal, choices) {
   await seek(at)
   signal.throwIfAborted()
   for (const { thumb, time } of frames.sort((a, b) => b.score - a.score).slice(0, 3)) {
-    const pick = button(time.toFixed(2) + ' 秒', () => {
+    const pick = button(time.toFixed(1) + ' 秒', () => {
       player.pause()
       player.currentTime = time
     })
@@ -2481,9 +2593,9 @@ async function referenceWindow(blob, most = 120) {
   }
   return best
 }
-function movieForm(file, item) {
+function movieForm(file, item, ask) {
   if (!file.size || !file.type.startsWith('video/'))
-    throw Error('请选择可播放的视频')
+    throw Error(unreadable('video'))
   const from = active, page = tab
   const selected = item ? get(item.role) : current()
   if (item && (item.kind !== 'video' || item.blob !== file || selected?.kind !== 'role')) staleData()
@@ -2530,6 +2642,7 @@ function movieForm(file, item) {
     el('label', '', sound, '提取原声为 WAV'),
     el('small', '', '保留原声道和背景声，不分离人声。'),
   )
+  const made = ask && madeTick(() => importMovie(file, true).catch(error))
   const range = el(
     'div',
     'split',
@@ -2563,7 +2676,7 @@ function movieForm(file, item) {
         kind: 'video',
         id: uid(),
         role: owner.id,
-        name: file.name,
+        name: ownName(file.name, owner.id),
         blob: file,
         created: now,
       }
@@ -2607,7 +2720,7 @@ function movieForm(file, item) {
         if (useImage)
           append(
             'image',
-            '形象-' + m.currentTime.toFixed(2) + '秒-' + now + '.png',
+            freshName('形象', owner.id),
             autoImage?.time === m.currentTime ? autoImage.blob : await captureFrame(m, file),
           )
         if (useAudio) {
@@ -2620,7 +2733,7 @@ function movieForm(file, item) {
             controller.signal,
             wave,
           )
-          append('voice', '原声-' + begin + '秒-' + now + '.wav', blob)
+          append('voice', freshName('原声', owner.id), blob)
         }
         if (!valid()) staleData()
         if (item) await verifyVideoSource(item, valid)
@@ -2637,6 +2750,7 @@ function movieForm(file, item) {
         if (key !== token) return
         checkApproval(records, { owner, inputs: [video], valid })
         const originalDuration = m.duration
+        if (isNew && (!from || page === 'create')) await takeText(from, owner.id)
         active = owner.id
         const d = draft()
         d.visual = video.id
@@ -2667,6 +2781,7 @@ function movieForm(file, item) {
     m,
     note,
     choices,
+    ...(made ? [made.node] : []),
     opts,
     range,
     audition,
@@ -2748,6 +2863,7 @@ function movieForm(file, item) {
   m.onloadeddata = async () => {
     m.onloadeddata = null
     if (key !== token || !Number.isFinite(m.duration) || m.duration < .1) return
+    if (!m.videoWidth) return m.onerror() // only its sound can be played
     const signal = sampling.signal
     scanning = true
     submit.disabled = true
@@ -2771,14 +2887,14 @@ function movieForm(file, item) {
     if (soundResult.status === 'rejected') {
       sound.checked = false
       sound.onchange()
-      const reason = soundResult.reason?.message
-      listen.replaceChildren(el('p', 'tip', '本次未能提取原声' +
-        (reason ? '：' + reason : '') + '。原片仍保留，可调整范围后重新勾选。'))
+      sound.disabled = (await factsOf({ id: url, blob: file })).sound === false
+      listen.replaceChildren(el('p', 'tip', sound.disabled ? '这段视频没有声音，会做成无声的成片。要有人说话，以后可以在“角色”里录音或导入声音。'
+        : '没有提取到原声。' + trouble(soundResult.reason).replace(/。?$/, '。') + '原片会完整保留，可以改起点和时长，再勾选一次。'))
     }
     note.textContent = frameResult.status === 'fulfilled' && autoImage
       ? '已选 ' + autoImage.time.toFixed(2) + ' 秒清晰帧。可拖动改选，保存时以当前画面为准。'
       : frameResult.status === 'rejected'
-        ? '自动选帧未完成：' + (frameResult.reason?.message || '未知原因') + '。请播放并暂停在需要的画面。'
+        ? '自动选帧未完成。请播放视频，暂停在需要的画面。'
         : '请播放并暂停在需要的画面。'
   }
   const leave = () => { if (key === token) close() }
@@ -2797,8 +2913,11 @@ function movieForm(file, item) {
         '原片 ' + m.duration.toFixed(2) + ' 秒 · 拖动或暂停选取形象'
     }
   }
+  // The form is of no use for a film that cannot be seen, so another one is asked for.
   m.onerror = () => {
-    if (key === token) error(Error('无法播放该视频，请选择此浏览器支持的原片'))
+    if (key !== token) return
+    pickMovie()
+    error(Error(unreadable('video')))
   }
 }
 async function captureFrame(m, movie) {
@@ -2850,8 +2969,11 @@ const instructions = [
   'light',
   'props',
 ]
+// What should be looked at before a film is made: in its title, which has the largest letters, and in its text.
+const flaws = (d) => [...review(d.title || '').map((x) => ({ ...x, head: true })), ...review(d.script)]
 function checkpoints(d) {
-  const hits = review(d.script)
+  keepSoon()
+  const hits = flaws(d)
   const blocked = severe(d.script) || hits.some((x) => x.blocked)
   $('warnings').textContent = blocked
     ? '高风险内容 · 请先修改并重新检查'
@@ -2859,8 +2981,8 @@ function checkpoints(d) {
       : '检查营销表述、隐私与发布事项'
   $('risk').classList.toggle('warn', blocked || !!hits.length)
   const chars = d.script.replace(/[\s，。？！、…；：,.!?]/gu, '').length
-  const length = Math.ceil(chars / 4)
-  $('estimate').textContent = chars
+  const length = Math.ceil(chars / 4), cut = d.cuts && String(+(+d.seconds).toFixed(1)) // a film has 30 pictures a second, which gives odd numbers
+  $('estimate').textContent = cut ? '已剪好，共 ' + cut + ' 秒' : chars
     ? '约 ' + length + ' 秒' + (length > +d.seconds ? ' · 可能超时' : '')
     : '约 4 字 / 秒'
   $('undo').disabled = !d.undo?.length
@@ -2876,7 +2998,7 @@ function checkpoints(d) {
       ? get(d.visual)?.talk ? '当前使用口播视频的声音。改字只改变字幕，换台词请重新生成 AI 口播。'
         : '当前使用原片声音。改字只改变字幕，换口播请重录或导入新音轨。'
       : d.speaker === 'mute'
-        ? '当前为无声作品。需要口播可在下方写稿后录音。'
+        ? '当前为无声作品，只有字幕。需要声音时，请在上面另选或录制。'
         : androidApp
           ? '改稿后点离线配音，按新文案朗读。口型不会自动改变。'
           : '使用所选音轨。修改字幕不会改变声音或嘴形。')
@@ -2887,6 +3009,8 @@ function checkpoints(d) {
   $('matchSource').hidden = (!androidApp && !imageStudioAvailable) || $('sourceTools').hidden
   $('cutInfo').replaceChildren()
   $('seconds').readOnly = !!d.cuts
+  $('fixedLength').hidden = !d.cuts
+  if (cut) $('seconds').value = cut
   if (d.cuts) {
     $('cutInfo').append(
       el(
@@ -2895,7 +3019,7 @@ function checkpoints(d) {
         '按行对应 ' +
           d.cuts.length +
           (clip ? ' 段画面，共 ' : ' 段原片，共 ') +
-          d.seconds +
+          cut +
           ' 秒。每行一个片段。',
       ),
       button('调整片段', () => cutSheet(d.cuts)),
@@ -2907,22 +3031,30 @@ function checkpoints(d) {
     )
   }
 }
+// Whether AI has written a text belongs to that text and comes back with it.
 function remember(d) {
-  d.undo = [...(d.undo || []).slice(-19), d.script]
+  d.undo = [...(d.undo || []).slice(-19), { script: d.script, ai: d.ai }]
 }
-function writeText(value, rememberOld = true) {
+function typed(d, value) {
+  remember(d)
+  const earlier = d.undo.findLast((x) => x.script === value) // cut out and put in again, or undone by the browser
+  d.ai = earlier ? earlier.ai : d.ai && !another(d.script, value)
+}
+// ai says who has written this text. Without it this is the old text with some changes.
+function writeText(value, ai, rememberOld = true) {
   if (value.length > 2000)
     throw Error('文案超过 2000 字，请分批编辑，原稿已保留')
   const d = draft()
   if (rememberOld && value !== d.script) remember(d)
   d.script = value
+  d.ai = !!(ai ?? d.ai) && /\S/.test(value)
   $('script').value = value
   checkpoints(d)
 }
 function checkSheet(after) {
   const d = draft(),
     text = d.script,
-    hits = review(text),
+    hits = flaws(d),
     snapshot = renderSnapshot(d)
   let blocked = severe(text) || hits.some((x) => x.blocked)
   const key = show(
@@ -2930,7 +3062,7 @@ function checkSheet(after) {
     el(
       'p',
       'meta',
-      '中国大陆 · 常见广告及内容风险提示。仅检查文案，不代表平台审核结论。请同时检查原声音轨和画面。',
+      '中国大陆 · 常见广告及内容风险提示。仅检查标题和文案，不代表平台审核结论。请同时检查原声音轨和画面。',
     ),
   )
   body.append(
@@ -2938,7 +3070,7 @@ function checkSheet(after) {
       'p',
       blocked ? 'riskNote' : 'tip',
       blocked
-        ? '文案包含高风险内容，不能继续生成。请先修改并重新检查。'
+        ? '包含高风险内容，不能继续生成。请先修改并重新检查。'
         : hits.length ? '发现 ' + hits.length + ' 处待复核表述，可逐项修改。'
           : '未命中本机词表，请继续核对事实和授权。',
     ),
@@ -2948,51 +3080,56 @@ function checkSheet(after) {
     if (drafts.get(active) !== d || text !== d.script || renderSnapshot(d) !== snapshot) staleData()
     return true
   }
-  const rewrite = (value) => {
+  const rewrite = (value, ai, title = d.title || '') => {
     if (!valid()) return
-    writeText(value)
+    $('title').value = d.title = title
+    writeText(value, ai)
     checkSheet()
   }
   // Whoever understands the whole text says so above the list of words. It takes some seconds.
   const meaning = el('div')
   body.append(meaning)
   if (text.trim() && !androidApp) import('/artip/check.js').then(({ tell }) => tell(kit, text, meaning, {
-    change: (start, end, words) => rewrite(text.slice(0, start) + words + text.slice(end)),
+    change: (start, end, words) => rewrite(text.slice(0, start) + words + text.slice(end), !!words.trim() || d.ai),
     stop() { blocked = true; body.querySelector('.goOn')?.remove() },
   })).catch(() => {})
   const ready = hits.filter((x) => x.replacement).length
-  if (ready) body.append(button('全部采用建议（' + ready + ' 处）', () => rewrite(adopted(text)), 'primary'))
+  if (ready) body.append(button('全部采用建议（' + ready + ' 处）', () => rewrite(adopted(text), undefined, adopted(d.title || '')), 'primary'))
   function appendHit(hit) {
-    const { word, start, title, reason, replacement } = hit,
-      end = start + word.length
+    const { word, start, title, reason, replacement, head } = hit,
+      end = start + word.length, whole = head ? d.title : text
     const edit = el('input')
     edit.value = replacement ?? ''
     edit.placeholder = '填写符合事实的表述，留空将删除'
-    edit.maxLength = 300
+    edit.maxLength = head ? Math.max(0, $('title').maxLength - whole.length) + word.length : 300
     const row = el(
       'div',
       'review',
-      el('b', '', (hit.blocked ? '高风险 · ' : '') + title),
+      el('b', '', (hit.blocked ? '高风险 · ' : '') + (head ? '标题 · ' : '') + title),
       el(
         'p',
         '',
-        text.slice(Math.max(0, start - 10), start),
+        whole.slice(Math.max(0, start - 10), start),
         el('mark', '', word),
-        text.slice(end, end + 10),
+        whole.slice(end, end + 10),
       ),
       el('small', 'meta', reason),
       edit,
     )
     row.append(
-      button('应用修改', () => rewrite(text.slice(0, start) + edit.value + text.slice(end))),
+      button('应用修改', () => {
+        const value = whole.slice(0, start) + edit.value + whole.slice(end)
+        return head ? rewrite(text, undefined, value) : rewrite(value)
+      }),
       button('定位原文', () => {
         if (!valid()) return
         close()
-        setStage(0)
-        $('script').focus()
+        setStage(head ? 3 : 0)
+        const field = $(head ? 'title' : 'script')
+        field.focus()
         // Textareas normalize CRLF even if a restored draft kept both units.
-        const offset = (i) => text.slice(0, i).replace(/\r\n?/g, '\n').length
-        $('script').setSelectionRange(offset(start), offset(end))
+        const offset = (i) => whole.slice(0, i).replace(/\r\n?/g, '\n').length
+        field.setSelectionRange(offset(start), offset(end))
       }),
     )
     body.append(row)
@@ -3124,16 +3261,19 @@ function editSettings(data) {
     }))
   return result
 }
-function reopen(job) {
+async function reopen(job) {
   const d = editSettings(job.recipe || job), before = { font: 'white', place: 'low' } // of works that do not name a style
+  d.ai &&= /\S/.test(job.script ?? '') // earlier versions kept it without a text
   const role = get(job.role)
   const original = get(d.visual)
   if (!d.visual && job.recipe) {
+    const kept = await putAway(role.id)
     active = role.id
     drafts.delete(active)
     Object.assign(draft(), before, d)
     close()
     go('create')
+    if (kept) toast(kept)
     return
   }
   if (
@@ -3148,22 +3288,24 @@ function reopen(job) {
       el('p', 'meta', '无法还原画面，仍可复制文案到角色的创作页。'),
       button(
         '仅复用文案',
-        () => {
+        async () => {
           if (key !== token) return
           if (role?.kind !== 'role' || owner !== recordMetadata(get(job.role)) ||
               drafts.get(job.role) !== prior || JSON.stringify(prior) !== snapshot) staleData()
           if (typeof text !== 'string' || text.length > 2000) throw Error('无法复用这份文案，原稿已保留。')
+          const kept = await putAway(role.id)
           active = role.id
           close()
           go('create')
-          writeText(text)
-          if (d.ai) draft().ai = true
+          writeText(text, d.ai)
+          if (kept) toast(kept)
         },
         'primary',
       ),
     )
     return
   }
+  const kept = await putAway(role.id)
   active = role.id
   drafts.delete(active)
   const fresh = draft()
@@ -3176,7 +3318,8 @@ function reopen(job) {
   close()
   go('create')
   $('script').scrollIntoView({ block: 'center' })
-  if (missing || !job.recipe) toast('原音轨设置不可用，请重新核对声音')
+  const words = kept + (missing || !job.recipe ? '原音轨设置不可用，请重新核对声音。' : '')
+  if (words) toast(words)
 }
 function saved(role) {
   return role?.notes || []
@@ -3184,6 +3327,39 @@ function saved(role) {
 function notesFull() { return saved(current()).length >= 30 }
 function keepNote(d, r = current()) {
   return save({ ...r, notes: [{ id: uid(), created: Date.now(), recipe: editSettings(d) }, ...saved(r)] }, r)
+}
+// An unfinished text that makes room for another one goes to the drafts of its role, unless it is
+// there or in a finished film already. The answer tells the person so.
+async function putAway(id) {
+  const d = drafts.get(id), role = get(id), text = JSON.stringify(editSettings(d))
+  const same = (x) => !!x && JSON.stringify(editSettings(x)) === text
+  if (!d?.script.trim() || saved(role).some((x) => same(x.recipe)) || all('job').some((x) => x.role === id && same(x.recipe))) return ''
+  if (saved(role).length >= 30) throw Error('「' + role.name + '」的草稿已经存满 30 份，放不下没写完的文案。请先删除几份草稿。')
+  await keepNote(d, role)
+  return '「' + role.name + '」没写完的文案已放进草稿箱。'
+}
+// A text goes along to another role with its title, look and music. Picture, sound and cuts are
+// those of that role.
+async function takeText(from, to) {
+  const d = drafts.get(from)
+  if (from === to || !d?.script.trim()) return
+  const there = drafts.get(to) || blank(), kept = await putAway(to), song = get(d.music), voice = get(there.speaker)
+  const cuts = !there.script.trim() && there.cuts?.length === d.script.split('\n').length ? there.cuts : undefined
+  const length = (x) => x.cuts ? '10' : x.seconds
+  let music = d.music
+  if (song) { // it was imported for the other role
+    const own = all('music').find((x) => x.role === to && x.name === song.name && x.blob.size === song.blob.size) || { ...song, id: uid(), role: to, created: Date.now() }
+    if (!get(own.id)) await save(own)
+    music = own.id
+  }
+  drafts.set(to, { ...d, visual: there.visual, reference: there.reference, shapes: there.shapes, cuts, music,
+    speaker: voice?.synthetic && voice.script !== d.script.trim() ? '' : there.speaker,
+    seconds: cuts ? there.seconds : length(there.visual ? there : d),
+    orientation: there.shapes ? there.orientation : d.shapes?.own || d.orientation,
+    backdrop: rooms[d.backdrop] ? d.backdrop : there.backdrop })
+  if (get(from)) Object.assign(d, { script: '', title: '', ai: false, undo: [] })
+  else drafts.delete(from)
+  if (kept) toast(kept)
 }
 async function saveNote() {
   const d = draft()
@@ -3226,7 +3402,8 @@ function notesSheet() {
           '删除',
           () =>
             ask('删除草稿', '这份本机草稿将被删除。', async () => {
-              await save({ ...role, notes: notes.filter((n) => n.id !== x.id) }, role)
+              const now = get(role.id)
+              await save({ ...now, notes: saved(now).filter((n) => n.id !== x.id) }, now)
               notesSheet()
             }),
           'danger',
@@ -3266,8 +3443,9 @@ function cutSheet(cuts, source) {
     video = source || get(d.visual)
   if (video?.kind !== 'video') throw Error('请先选择原视频画面')
   const edits = d.script.split('\n')
+  let room = 1800 // a film has 60 seconds at most
   const rows = cuts.map((cut, i) => {
-    const chk = Object.assign(el('input'), { type: 'checkbox', checked: true })
+    const chk = Object.assign(el('input'), { type: 'checkbox', checked: (room -= cut.end - cut.start) >= 0 })
     const text =
       cuts === d.cuts && edits.length === cuts.length ? edits[i] : cut.text
     const node = el(
@@ -3308,7 +3486,7 @@ function cutSheet(cuts, source) {
       'p',
       'meta',
       (video.talk ? '取消勾选会同时移除该句的画面和声音。' : video.design ? '取消勾选会移除该句的画面。' : '取消勾选会同时移除该句的画面和原声。') +
-        '只拼接勾选的时间段，句间空白不保留。应用后将替换当前文案，保留原文件。',
+        '只拼接勾选的时间段，句间空白不保留。应用后将替换当前文案，保留原文件。' + (room < 0 ? '成片最长 60 秒，后面的句子先没有勾选，可以改选。' : ''),
     ),
     status,
     ...rows.map((r) => r.node),
@@ -3327,7 +3505,7 @@ function cutSheet(cuts, source) {
         d.seconds = String(Number((count / 30).toFixed(4)))
         if (!video.design || video.talk) d.speaker = 'original'
         else if (d.speaker === 'original') d.speaker = 'mute'
-        writeText(text)
+        writeText(text, spans.every((x) => edits.includes(x.text)) && d.ai)
         close()
         creation()
       },
@@ -3350,7 +3528,7 @@ async function importText(file) {
     text = new TextDecoder('gb18030', { fatal: true }).decode(raw)
   }
   if (/\.srt$/i.test(file.name)) return cutSheet(parseSrt(text))
-  writeText(text.replace(/\r\n?/g, '\n'))
+  writeText(unmarked(text.replace(/\r\n?/g, '\n')), text.includes(textMark))
   close()
 }
 
@@ -3457,7 +3635,7 @@ function checkCut(d) {
   if (lines.length !== d.cuts.length || (lines.some((s) => !s.trim()) &&
       !(d.cuts.length === 1 && d.font === 'off' &&
         (d.speaker === (get(d.visual)?.design && !get(d.visual).talk ? 'mute' : 'original') || (d.speaker === 'mute' && d.music)))))
-    throw Error('请保持一行对应一句。删句请点“调整片段”。')
+    throw Error(uneven)
   if (get(d.visual)?.kind !== 'video') throw Error('分段剪辑需要原视频')
 }
 // What is wrong with a text, in one line for the message that stops it.
@@ -3473,7 +3651,7 @@ function runRender() {
     throw Error('有未核对的导演要求。请在镜头页解析并应用，或清空要求后按手动设置剪辑。')
   const dumb = clip && !get(d.visual).talk
   if (!d.script.trim() && !(d.font === 'off' && film && (d.speaker === (dumb ? 'mute' : 'original') || (d.speaker === 'mute' && d.music))))
-    throw Error('请填写文案，或选择' + (dumb ? '无声' : '原视频声音') + '并关闭字幕。')
+    throw Error('请填写文案。没有文案时，请关闭字幕，并' + (dumb ? '选择无声。' : '保留原声或加上配乐。'))
   if (!get(d.visual)) throw Error('请先选择形象或视频')
   const issue = voiceIssue(d, get(d.speaker))
   if (issue) throw Error(issue)
@@ -3484,8 +3662,8 @@ function runRender() {
     )
   )
     throw Error('请先补充模板中的【占位内容】')
-  if (severe(d.script)) throw Error('包含高风险内容，须先修改并重新检查' + worst(d.script))
-  if (review(d.script).length) {
+  for (const [text, where] of [[d.title || '', '标题'], [d.script, '']]) if (severe(text)) throw Error(where + '包含高风险内容，须先修改并重新检查' + worst(text))
+  if (flaws(d).length) {
     const approved = renderSnapshot(d)
     return checkSheet(() => {
       if (draft() !== d || renderSnapshot(d) !== approved) staleData()
@@ -3520,7 +3698,7 @@ async function previewCaption() {
     const { preview } = await import('/artip/render.js')
     if (!valid()) return
     const scene = status ? await (await import('/artip/backdrop.js')).scene(kit, d, stop.signal, (text) => { status.textContent = text }) : undefined
-    const canvas = await preview(visual, { ...settings, scene, audio: d.speaker === 'original' ? visual : get(d.speaker) }).finally(() => scene?.close()), large = await framed()
+    const canvas = await preview(visual, { ...settings, scene, audio: d.speaker === 'original' ? visual : get(d.speaker), song: get(d.music) }).finally(() => scene?.close()), large = await framed()
     if (!valid()) return
     show(
       '首帧预览',
@@ -3570,7 +3748,9 @@ on($('breaks'), () => {
 })
 $('undo').onclick = () => {
   const d = draft()
-  if (d.undo?.length) writeText(d.undo.pop(), false)
+  if (!d.undo?.length) return
+  const last = d.undo.pop()
+  writeText(last.script ?? last, !!last.ai, false) // of a text from another tab only the words are known
 }
 on($('draftSave'), saveNote)
 $('draftOpen').onclick = notesSheet
@@ -3891,9 +4071,9 @@ function setStage(n, scroll = true) {
       '',
       (current()?.name || '未选角色') +
         ' · ' +
-        (v?.name || '未选画面') +
+        (v ? nameOf(v) : '未选画面') +
         ' · ' +
-        (issue ? '配音待更新' : audio?.name ||
+        (issue ? '配音待更新' : audio ? nameOf(audio) :
           (d.speaker === 'original' ? (v?.talk ? '口播视频的声音' : '原声') : d.music ? '没有人声' : '无声 · 仅字幕')) +
         (d.backdrop ? ' · 背景 ' + roomName(d) : ''),
     ),
@@ -3904,7 +4084,7 @@ function setStage(n, scroll = true) {
       '导演提示尚未执行。仅作拍摄参考的内容不会改变画面。'), el('p', 'meta', directionText(d)))
   }
   if (n === 3 && v) {
-    const clip = media(v.kind, src(v), v.name)
+    const clip = mediaOf(v)
     if (v.kind === 'video' && d.speaker !== 'original')
       clip.defaultMuted = clip.muted = true
     $('recap').append(el('p', 'meta', (v.design ? 'AI 生成的画面' : '原素材核对') + '，未应用剪辑、字幕' + (d.backdrop ? '、新背景' : '') + '或混音。'), clip)
@@ -3915,6 +4095,7 @@ function setStage(n, scroll = true) {
   }
   if (n === 3) finishing()
   if (scroll) scrollTo(0, 0)
+  placed()
 }
 document
   .querySelectorAll('[data-step]')
@@ -4211,8 +4392,7 @@ function aiSheet(mode) {
                     throw Error('请精简至 1000 字以内')
                   d.director = result.value
                   $('director').value = d.director
-                } else writeText(result.value)
-                d.ai = true
+                } else writeText(result.value, true)
                 close()
                 setStage(mode === 'director' ? 2 : 0)
               },
@@ -4225,14 +4405,14 @@ function aiSheet(mode) {
             const text = result.value
             const currentCopy = () => currentView(view) && validDraft() && result.value === text
             try {
-              await navigator.clipboard.writeText(text)
+              await navigator.clipboard.writeText(markText(text))
             } catch (err) {
               if (currentCopy()) throw err
               return
             }
             if (!currentCopy()) return
             close()
-            toast('已复制')
+            toast('已复制，最后一行写明内容由 AI 生成')
           }),
         )
       } finally {
@@ -4602,7 +4782,7 @@ function sceneSheet(fromDirector = false) {
         return value && !/^(保留|原样|不变|不改|原片)/.test(value)
       }))
     const selected = photos[select.selectedIndex]
-    const voice = selected.originalId && assets('voice').find(v => v.originalId === selected.originalId && !v.synthetic)
+    const voice = selected.originalId && assets('voice').find(v => v.originalId === selected.originalId && recorded(v))
     const snapshot = renderSnapshot(d)
     if (!photo || crop.hidden || busy) return
     const controller = new AbortController()
@@ -4769,12 +4949,13 @@ const smoothFacts = (measured) => drawnFacts(measured.replace(/[\d.]+ fps/, '24 
 const labelled = async (...clip) => (await import('/artip/render.js')).markGenerated(...clip)
 // A long text is said in several clips. Each has a number of its own.
 const jobsOf = (task) => task.pieces || [task]
-const jobData = (task, job = task) => ({ video_id: job.id, model: job.model, ...(task.own ? { own: task.own } : {}) })
+const jobData = (task, job = task) => ({ video_id: job.id, model: job.model })
+// What was ordered with the key of a visitor is followed and fetched there.
+const ordered = async (what, ...more) => (await import('/artip/orders.js'))[what](kit, ...more)
 const dropClip = (task) => Promise.all(jobsOf(task).map((job) => videoRequest('video-remove', jobData(task, job))))
 // A clip goes to the converter on this computer. Settings go to the model on this
 // computer or to the routes that call Agnes.
 async function videoRequest(path, data, signal, type = 'json') {
-  if (data.own) return (await import('/artip/own.js')).filmRequest(own, path, data, signal)
   const clip = data instanceof Blob, here = madeHere(data.model)
   let reply
   try {
@@ -4923,7 +5104,7 @@ function videoSheet() {
 }
 function taskRows() {
   return videoTasks().map((task) => button(el('span', '', task.note,
-    el('small', '', task.model + ' · ' + task.seconds + ' 秒 · 查看进度并取回')), () => videoTask(task), 'quick'))
+    el('small', '', task.saved ? '还没有导出成片 · 点开继续' : task.model + ' · ' + task.seconds + ' 秒 · 查看进度并取回')), () => videoTask(task), 'quick'))
 }
 const minutes = (seconds) => seconds < 60 ? '不到 1 分钟' : '约 ' + Math.round(seconds / 60) + ' 分钟'
 // This Mac makes the clip itself. That costs time and no money, and only Claude
@@ -5059,23 +5240,25 @@ function againButton(task) {
   })
 }
 function videoTask(task) {
+  if (task.saved) return finishFilm(task)
+  if (task.own) return ordered('watch', task.id)
   // The face and the voice of one role do not belong into the library of another.
   if (task.role && task.role !== active && get(task.role)) {
     active = task.role
     draw()
   }
   const control = new AbortController(), { signal } = control, here = madeHere(task.model)
-  const jobs = jobsOf(task), maker = task.own ? serviceNames[task.own] : 'Agnes'
+  const jobs = jobsOf(task)
   const status = el('p', 'tip', '正在查询任务…'), progress = el('progress')
   status.setAttribute('role', 'status')
   const later = el('p', 'meta', task.unsaved ? '本机无法保存任务记录，请保持窗口打开。编号 ' + task.id
       : here ? '可以关闭窗口，生成会继续。请让工作室保持运行，不要合上电脑。完成后 7 天内从“AI 生成视频”取回并保存。'
-    : '可以关闭窗口，稍后从“AI 生成视频”继续查看。' + (task.own === 'bailian' ? '请在 24 小时内取回，之后会失效。' : ''))
+    : '可以关闭窗口，稍后从“AI 生成视频”继续查看。')
   const key = show('AI 视频任务', status, progress, ...(task.advice ? [el('p', 'riskNote', task.advice)] : []),
     el('p', 'meta', [task.note, task.model, task.seconds + ' 秒'].join(' · ')), later,
     button('返回', () => start('film')),
     here ? dropButton(task, '停止或删除', '还在生成的会立即停止，已经生成但没有保存的视频会删除，不能恢复。') : button('移除任务记录', () => ask('移除任务记录',
-      '只移除这里的记录。' + maker + '上的任务不会取消，之后也不能再从这里取回视频。', () => {
+      '只移除这里的记录。Agnes 上的任务不会取消，之后也不能再从这里取回视频。', () => {
         keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
         close()
       }), 'danger'))
@@ -5088,7 +5271,7 @@ function videoTask(task) {
         const state = await videoRequest('video-status', data, signal)
         if (state.status === 'completed') break
         if (state.status === 'failed')
-          throw Object.assign(Error((state.gone ? '' : '生成失败。') + (state.error || maker + '没有说明原因。')), { final: true })
+          throw Object.assign(Error((state.gone ? '' : '生成失败。') + (state.error || 'Agnes 没有说明原因。')), { final: true })
         if (state.status === 'in_progress') progress.value = (n - 1 + state.progress / 100) / jobs.length
         const waited = Math.floor((Date.now() - task.created) / 60000)
         status.textContent = (state.again ? '刚才画好的一条里有错字，已经丢弃，正在重新生成。' : '') + at +
@@ -5136,7 +5319,7 @@ function videoTask(task) {
       status.textContent = '补帧没有完成，正在取回原始画面…'
     }
     if (!smooth) clip = await labelled(await steady('video-file', data), signal, here ? drawnFacts : undefined)
-    if (!here && !task.own && clip.fps < 29.95) {
+    if (!here && clip.fps < 29.95) {
       status.textContent = '原始画面为 ' + +clip.fps.toFixed(2) + ' fps，正在本机补帧到 30 fps…'
       try {
         const result = await labelled(await steady('motion', clip.blob), signal,
@@ -5176,8 +5359,6 @@ function videoTask(task) {
     status.textContent = err.final ? '这个任务已经结束。可以' + (here ? '删除它' : '移除记录') + '，修改描述后重新提交。'
       : '没有取得视频，' + (task.unsaved ? '请保持窗口打开或记下编号。' : '任务记录仍保留。')
     error(err)
-    if (err.address) body.append(el('p', 'tip', '这家服务不允许网页直接取回视频。请打开它，保存到手机或电脑，再从“从视频创建 IP”导入。'),
-      Object.assign(el('a', 'primary', '打开视频'), { href: err.address, target: '_blank', rel: 'noopener noreferrer' }))
     if (!err.final) body.append(button('重新查询', () => videoTask(task)))
     else if (task.prompt && studio?.localVideo) body.append(againButton(task))
   })
@@ -5202,10 +5383,11 @@ function askedFor(made) {
   const kept = ['from', 'room', 'place', 'pose', 'wear', 'look', 'mood', 'hands', 'shape', 'desk', 'size', 'sharp', 'hair', 'rate', 'voice', 'goods'].filter((k) => typeof made?.[k] === 'string' && made[k].length <= 200)
   return kept.length ? { made: Object.fromEntries(kept.map((k) => [k, made[k]])) } : {}
 }
-async function talkAgain(clip) {
+// text and goods come from a film that was not finished: what its pieces were made from.
+async function talkAgain(clip, text = '', goods) {
   active = clip.role
   const { suggest } = await import('/artip/talk.js')
-  suggest({ ...clip.made, source: clip.made.from, text: '' })
+  suggest({ ...clip.made, source: clip.made.from, text }, goods)
   return start('talk')
 }
 // The draft takes the clip with its own sound and the line as its subtitles, one row for
@@ -5227,7 +5409,7 @@ function useTalk(film, line) {
   go('create')
   return true
 }
-function videoReview(task, original, smooth, problem) {
+function videoReview(task, original, smooth, problem, ...more) {
   const clip = smooth || original, name = (task.talk ? 'AI口播-' : 'AI视频-') + task.model + '-' + task.created
   // What the model drew stays in the studio until somebody wants that file as well.
   const control = new AbortController(), { signal } = control
@@ -5235,18 +5417,20 @@ function videoReview(task, original, smooth, problem) {
   clipSheet(task.talk ? '核对 AI 口播' : '核对 AI 视频', new File([clip.blob], name + '.mp4', { type: 'video/mp4' }), clip, [
     ...(problem ? [el('p', 'riskNote', problem + '画面仍为 ' + +original.fps.toFixed(2) + ' fps，导出时会重复部分画面。可以重新取回并补帧，动作会更流畅。')] : []),
     ...(task.talk ? [el('p', 'tip', '画面和声音都由 AI 生成，不是真实拍摄。请打开声音完整看一遍，长相、声音和嘴形都合适再保存。台词：' + task.talk)] : []),
-    el('p', 'tip', (task.pieces ? '由 ' + task.pieces.length + ' 段接成，隔一段画面近一些，让转接自然。请留意接缝处。'
+    el('p', 'tip', (task.pieces?.length > 1 ? '由 ' + task.pieces.length + ' 段接成，隔一段画面近一些，让转接自然。请留意接缝处。'
       : smooth ? (task.talk ? '' : '请完整播放后再保存。') + '请留意快速移动的部分，补出的画面由这台电脑根据前后画面推算，整段画面重新编码过' +
         (clip.sound ? '，声音没有改动。' : '。')
       : task.talk ? '' : '请完整播放后再保存。画面和声音没有重新编码。') +
       '保存到文件或导出时，画面上会写明 AI 生成。'),
-  ], () => {
+  ], async (item, finish) => {
     // A clip that is still too slow can be fetched and converted again.
+    if (problem) return
+    // The row leads back to a speaking film until the one with subtitles is saved, see generate().
+    const rest = finish ? [{ id: task.id, model: task.model, seconds: task.seconds, note: task.note, created: task.created, talk: task.talk, saved: item.id }] : []
     try {
-      if (!problem) {
-        keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
-        if (madeHere(task.model)) dropClip(task).catch(() => {}) // the library has it now
-      }
+      if (task.own) await ordered('drop', task.id, rest)
+      else keepVideoTasks((rows) => rows.flatMap((x) => x.id === task.id ? rest : [x]))
+      if (madeHere(task.model)) dropClip(task).catch(() => {}) // the library has it now
     } catch { /* The saved clip matters more than its old task row. */ }
   }, task)
   const end = cleanup
@@ -5255,7 +5439,7 @@ function videoReview(task, original, smooth, problem) {
     control.abort()
   }
   if (problem) body.append(button('重新取回并补帧', () => videoTask(task)))
-  if (!task.pieces) body.append(button('下载原始文件', async () => {
+  if (!(task.pieces?.length > 1)) body.append(button('下载原始文件', async () => {
     if (!source) {
       // Saving or deleting the clip would take the file away on its way here.
       const others = [...body.querySelectorAll('button')], note = el('p', 'tip', '正在从工作室取回原始文件…')
@@ -5277,37 +5461,61 @@ function videoReview(task, original, smooth, problem) {
   }))
   if (task.prompt && studio?.localVideo) body.append(againButton(task))
   if (madeHere(task.model)) body.append(dropButton(task, '删除这段视频', '这段视频还没有保存，删除后不能恢复。'))
+  body.append(...more)
+}
+// A speaking clip becomes the finished film at once. Another text that is being worked on goes to
+// the drafts of the role first.
+async function finishTalk(film, line) {
+  const d = draft(), busy = !talkFits(film, line)
+  if (busy) {
+    if (d.script.trim()) await keepNote(d)
+    d.script = ''
+    delete d.cuts
+  }
+  useTalk(film, line)
+  await runRender()
+  if (busy && tab === 'works') toast('成片已保存。创作页里原来的文案已存为草稿')
+}
+function roomForTalk(film, line) {
+  if (!talkFits(film, line) && notesFull()) throw Error('创作页里有另一份文案，草稿已经存满 30 份，放不下了。请只保存片段，或先删除几份草稿。')
+}
+// The film with subtitles is there, so the row that led back to its clip goes.
+function filmDone(clip) {
+  if (videoTasks().some((x) => x.saved === clip)) keepVideoTasks((rows) => rows.filter((x) => x.saved !== clip))
+}
+// The page was left before the film with subtitles was saved. The clip is in the library.
+function finishFilm(task) {
+  const film = get(task.saved)
+  if (!film) {
+    keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
+    cloudList()
+    throw Error('这段视频已经不在素材库里。')
+  }
+  active = film.role
+  draw()
+  roomForTalk(film, task.talk)
+  close()
+  return finishTalk(film, task.talk)
 }
 // The last look at a generated clip before it becomes material of the role.
 function clipSheet(title, file, clip, notes, after = () => {}, { talk = '', parts, pose, made } = {}) {
   const owner = { ...current() }, control = new AbortController()
   const url = URL.createObjectURL(file), player = media('video', url)
   player.className = 'extract'
-  // A speaking clip becomes the finished film at once. Another text that is being worked on
-  // goes to the drafts of the role first.
   const keep = (finish) => async () => {
     const item = { id: uid(), role: owner.id, kind: 'video', name: file.name, created: Date.now(), blob: file,
       design: true, ...(talk ? { talk: true, parts: spokenParts(parts), ...(pose ? { pose } : {}), ...(made ? { made } : {}) } : {}), ...clipFacts(clip) }
-    const busy = finish && !talkFits(item, talk)
-    if (busy && notesFull()) throw Error('创作页里有另一份文案，草稿已经存满 30 份，放不下了。请只保存片段，或先删除几份草稿。')
+    if (finish) roomForTalk(item, talk)
     await save(item,
       undefined, { owner, inputs: [], signal: control.signal, valid: () => key === token && active === owner.id })
-    after()
+    await after(item, finish)
     if (key !== token) return
     close()
     draw()
-    if (busy) {
-      const d = draft()
-      if (d.script.trim()) await keepNote(d)
-      d.script = ''
-      delete d.cuts
-    }
-    const used = talk && useTalk(get(item.id), talk)
-    if (!finish || !used) return toast(used ? '已保存，并放进创作页。核对字幕后就可以导出成片' : '已保存到素材库，可在创作页选为画面')
-    await runRender()
-    if (busy && tab === 'works') toast('成片已保存。创作页里原来的文案已存为草稿')
+    if (finish) return finishTalk(get(item.id), talk)
+    toast(talk && useTalk(get(item.id), talk) ? '已保存，并放进创作页。核对字幕后就可以导出成片' : '已保存到素材库，可在创作页选为画面')
   }
-  const key = show(title, player, el('p', 'meta', '模型原始输出 · ' + clip.native), ...notes,
+  const key = show(title, player, ...(clip.native ? [el('p', 'meta', '模型原始输出 · ' + clip.native)] : []), ...notes,
     ...(talk ? [button('加字幕，保存成片', keep(true), 'primary')] : []),
     button('保存到「' + owner.name + '」' + (talk ? '，先不导出' : ''), keep(false), talk ? '' : 'primary'))
   cleanup = () => {
@@ -5315,35 +5523,58 @@ function clipSheet(title, file, clip, notes, after = () => {}, { talk = '', part
     URL.revokeObjectURL(url)
   }
 }
-// A clip that the app marked as generated is not imported as own footage, even
-// if it comes back as a file under another name.
-async function importMovie(file) {
+// What says that a film which is brought in was made by AI: a mark in the file, or a task that could not fetch it.
+const awaited = (seconds) => videoTasks().filter((task) => task.byHand && seconds < +task.seconds + 2)
+async function whyMade(file) {
+  const { markedMP4, filmFacts } = await reader()
+  if (await markedMP4(file).catch(() => false)) return byItself
+  const { seconds } = await filmFacts(file).catch(() => ({}))
+  return awaited(seconds).length ? '“AI 生成视频”里有一段视频在等你导入，所以先勾上了。不是那一段就取消勾选。' : ''
+}
+// A clip that AI has made is not imported as own footage, even if it comes back as a file under
+// another name. made is the answer of somebody who has ticked it, or taken the tick away.
+async function importMovie(file, made) {
   const from = token, note = el('p', 'tip', '正在核对文件…')
   body.querySelector('.error')?.remove()
   body.append(note) // the first import also loads the code that reads it
   // A second file could only be dropped, and a new recording has no other copy.
   const pickers = [...body.querySelectorAll('input[type=file]')]
   for (const f of pickers) f.disabled = true
-  let clip
-  try { clip = await generatedMedia({ kind: 'video', blob: file }) }
-  catch (err) {
+  let clip, why, tick
+  try {
+    clip = made === undefined && await generatedMedia({ kind: 'video', blob: file })
+    if (!clip && made !== false) why = await whyMade(file)
+    if (made || why) clip = await labelled(file, new AbortController().signal)
+      .catch(async () => ({ ...await (await import('/artip/render.js')).filmFacts(file), blob: file })) // the record alone says it then
+  } catch (err) {
     if (from !== token) return
     error(err)
     // The button keeps the file: a video that was just taken has no other copy.
-    body.querySelector('.error').append(button('重试', () => importMovie(file)))
+    body.querySelector('.error').append(button('重试', () => importMovie(file, made)))
     return
   } finally {
     note.remove()
     for (const f of pickers) f.disabled = false
   }
   if (from !== token) return
-  if (!clip) return movieForm(file)
+  if (!clip) return movieForm(file, undefined, true)
+  if (clip.blob) {
+    const own = file
+    tick = madeTick(() => importMovie(own, false).catch(error))
+    if (why) tick.say(why)
+    else tick.box.checked = true
+    if (clip.blob !== file) file = new File([clip.blob], file.name.replace(/\.\w+$/, '') + '.mp4', { type: 'video/mp4' })
+  }
   // A file without an extension has no type, and a backup needs one. The mark
   // is only ever written into MP4 files.
   if (!file.type.startsWith('video/')) file = new File([file], file.name, { type: 'video/mp4' })
-  withRole(() => clipSheet('导入 AI 视频', file, clip, [el('p', 'tip',
+  withRole(() => clipSheet('导入 AI 视频', file, clip, [...(tick ? [tick.node] : []), el('p', 'tip',
     '这是 AI 生成的画面，不是真实拍摄。保存后不使用它自带的声音，用它导出的成片会带可见标识。' + (clip.fps < 29.5
-      ? '画面为 ' + +clip.fps.toFixed(2) + ' fps，导出时会重复部分画面。' : ''))]))
+      ? '画面为 ' + +clip.fps.toFixed(2) + ' fps，导出时会重复部分画面。' : ''))], () => {
+    // The film that a task waited for is here now.
+    const [task, more] = awaited(clip.seconds)
+    if (tick && task && !more) keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
+  }))
 }
 
 function connection() {
@@ -5356,7 +5587,7 @@ function connection() {
       'meta',
       androidApp
         ? '内置普通话识别、中文配音与授权音色提取。语音和视频在手机处理，不需要账号、网络或付费视频服务。初次使用需要约 430 MB 可用空间解包模型。'
-        : '导入、录音、拍摄、剪辑、字幕和导出都在这台设备上完成，素材不会上传。照片不会动，导入的视频保留原来的口型和动作。',
+        : '素材和作品保存在这台设备的浏览器里，不会上传。照片不会动，导入的视频保留原来的口型和动作。',
     ),
   )
   show(
@@ -5378,6 +5609,12 @@ function connection() {
     button('开源组件与许可', licenses),
   )
 }
+// How a film is cut and gets another voice, told where the text is written.
+const hints = () => show('怎么剪辑和配音', ...[
+  ['剪掉不要的话', '点“提取文案”，视频里说的话会变成一行一行的文字。再点“按时间轴剪原片”，取消不要的几行，画面和声音一起剪掉。没有人说话的视频，用“按原片手动分句剪辑”。'],
+  ['换成自己录的声音', '在“角色”里点“+ 导入或录制口播”。画面不变，人物的口型会和新的声音对不上。'],
+  ['让 AI 读出来', '点“AI 配音”，要先连接你自己的 AI 服务。适合照片和没有人说话的画面。想让人物开口说新的台词，请用 IP 页的“AI 口播”。'],
+].map(([title, text]) => el('div', 'policy', el('b', '', title), el('p', 'meta', text))), button('知道了', close, 'primary'))
 async function licenses() {
   const key = show('开源组件与许可', el('p', 'meta', '正在读取随包许可…'))
   let docs
@@ -5416,12 +5653,18 @@ async function licenses() {
     info,
   )
 }
-$('connect').onclick = $('webVoice').onclick = connection
+$('connect').onclick = connection
+$('webVoice').onclick = hints
 // Clips that are being made stand above the finished works.
 function making(task) {
-  const state = el('p', 'meta', task.seconds + ' 秒 · 提交于 ' + new Date(task.created).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))
-  const card = el('div', 'card', el('b', '', task.note), state, button('查看进度并取回', () => videoTask(task), 'accent'))
-  if (madeHere(task.model) && (!studio || studioLost)) return card
+  const state = el('p', 'meta', task.saved ? '视频已经保存，还没有导出成片。' : task.seconds + ' 秒 · 提交于 ' + new Date(task.created).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))
+  const card = el('div', 'card', el('b', '', task.note), state, button(task.saved ? '继续导出' : '查看进度并取回', () => videoTask(task), 'accent'))
+  if (task.saved) card.append(button('不导出了', () => {
+    keepVideoTasks((rows) => rows.filter((x) => x.id !== task.id))
+    cloudList()
+  }))
+  if (task.own) ordered('glance', task.id).then((text) => { if (text) state.textContent = text }).catch(() => {})
+  if (task.saved || task.own || (madeHere(task.model) && (!studio || studioLost))) return card
   Promise.all(jobsOf(task).map((job) => videoRequest('video-status', jobData(task, job)))).then((all) => {
     const done = all.filter((x) => x.status === 'completed').length, left = Math.max(0, ...all.map((x) => x.left || 0))
     state.textContent = all.some((x) => x.status === 'failed') ? '没有生成成功，点开看原因' : done === all.length ? '已经生成好，点开取回并保存'
@@ -5623,9 +5866,9 @@ function voiceSheet(d, original, spoken) {
     { box, node: rights, reset } = consent('确认这是本人或已明确授权合成的成年人声音，仅用于获准用途。', likeness())
   tone.id = 'voicePreset'
   if (androidApp) tone.add(new Option('普通话女声', ''))
-  const voices = assets('voice').filter((v) => !v.synthetic)
+  const voices = assets('voice').filter(recorded)
   for (const v of voices)
-    tone.add(new Option('提取音色 · ' + v.name, v.id))
+    tone.add(new Option('提取音色 · ' + nameOf(v), v.id))
   if (!androidApp && !voices.length)
     throw Error('请先在 IP 页从原视频提取 3 至 20 秒清晰的单人原声。')
   if (!androidApp && voices.some(v => v.id === d.speaker)) tone.value = d.speaker
@@ -5955,7 +6198,7 @@ async function matchSource() {
     if (!job.valid(source)) return
     report = await compareSpeech(sound, script, job.signal)
   } catch (e) {
-    if (job.valid(source)) body.replaceChildren(el('p', 'error', e.message))
+    if (job.valid(source)) body.replaceChildren(el('p', 'error', trouble(e)))
     return
   }
   if (!job.valid(source)) return
@@ -6018,13 +6261,13 @@ function transcriptSheet() {
   const field = el('select')
   for (const x of sources)
     field.add(
-      new Option((x.kind === 'video' ? '视频 · ' : '音频 · ') + x.name, x.id),
+      new Option((x.kind === 'video' ? '视频 · ' : '音频 · ') + nameOf(x), x.id),
     )
   if (sources.some((x) => x.id === d.visual)) field.value = d.visual
   const status = el(
     'p',
     'meta',
-    '支持 1 至 60 秒普通话，声音仅在本机处理。核对后再应用，不会覆盖原片。',
+    '支持 1 秒至 3 分钟的普通话，声音仅在本机处理。核对后再应用，不会覆盖原片。',
   )
   show('提取口播文案', el('label', '', '选择素材', field), status)
   const job = watchSpeech(d)
@@ -6045,8 +6288,8 @@ function transcriptSheet() {
           if (!job.valid(source)) return
           const pcm = await soundForRecognition(source, job.signal)
           if (!job.valid(source)) return
-          const cuts = await recognize(pcm, job.signal, here && ((share) => {
-            status.textContent = share < 1 ? '正在下载识别组件 ' + Math.floor(share * 100) + '%，关闭此窗口可取消。' : '正在识别普通话…'
+          const cuts = await recognize(pcm, job.signal, here && ((share, heard) => {
+            status.textContent = share < 1 ? '正在下载识别组件 ' + Math.floor(share * 100) + '%，关闭此窗口可取消。' : '正在识别普通话…' + (heard ? '已听完 ' + Math.floor(heard * 100) + '%' : '')
           }))
           if (!job.valid(source)) return
           const timed = cuts.length > 0 && cuts.every((c, i) =>
@@ -6074,7 +6317,7 @@ function transcriptSheet() {
               'p',
               'meta',
               timed
-                ? '时间为估算值，请对照声音核对文字和分段。改稿后可用作新文案，恢复识别原文才可使用原时间码。'
+                ? '时间为估算值，请对照声音核对。改错字不影响时间。要剪原片或导出字幕，行数须和识别结果一样。'
                 : '缺少可靠时间码，仅可校对并采用文字。采用文案不会更换画面或音轨。',
             ),
           )
@@ -6093,7 +6336,7 @@ function transcriptSheet() {
                   throw Error('请保留 1 至 2000 字')
                 if (d.cuts && val !== d.script)
                   throw Error('请先退出分段剪辑，避免新文案沿用原来的时间码。')
-                writeText(val)
+                writeText(val, false)
                 close()
                 creation()
                 setStage(0)
@@ -6102,9 +6345,15 @@ function transcriptSheet() {
             ),
           )
           if (!timed) return
+          // A time belongs to a line, so a corrected character changes none.
+          const kept = () => {
+            const now = lines.value.split('\n').map((x) => x.trim()).filter(Boolean)
+            return now.length === cuts.length && cuts.map((c, i) => ({ ...c, text: now[i] }))
+          }
           const checkedCuts = () => {
-            if (lines.value !== original) throw Error('文案已修改，不能沿用原时间码。')
-            return cuts
+            const rows = kept()
+            if (!rows) throw Error('识别结果有 ' + cuts.length + ' 行。请保持行数不变，一行对应一句。')
+            return rows
           }
           const actions = []
           if (source.kind === 'video')
@@ -6128,7 +6377,7 @@ function transcriptSheet() {
             }),
           )
           lines.oninput = () => {
-            for (const action of actions) action.disabled = lines.value !== original
+            for (const action of actions) action.disabled = !kept()
           }
           body.append(...actions)
         } catch (err) {
@@ -6157,6 +6406,7 @@ if (!androidApp && !imageStudioAvailable) $('speech').querySelector('span').repl
 $('webVoice').hidden = androidApp || imageStudioAvailable
 
 function draw() {
+  keepSoon()
   $('nick').textContent = $('userName').textContent =
     get('account')?.name || '本机用户'
   $('visitor').textContent =
@@ -6178,6 +6428,98 @@ async function storage() {
   $('space').textContent = '已用 ' + (usage / 1048576).toFixed(0) + ' MB。' + (kept ? '浏览器已同意长期保留这些数据。'
     : '浏览器可能自动清理很久没有打开的网页数据，重要作品请下载，并定期备份。')
 }
+// The way back: the places that were visited, none twice, with the first page first. The button back
+// of a phone goes this way, too. The browser's history has one entry for each place and one for an
+// open sheet, so that ArtIP is only left from its first page.
+let trail = [['ip', 0]], moving = null
+const depth = () => trail.length - 1 + (sheet.open ? 1 : 0), entry = () => history.state?.artip || 0
+function placed() {
+  const step = tab === 'create' ? stage : 0, at = trail.findIndex(([page, n]) => page === tab && n >= step)
+  trail = [...(at < 0 ? trail : trail.slice(0, at)), [tab, step]]
+  keepSoon()
+  settle()
+}
+async function settle() {
+  await null // a sheet that gives way to another one changes nothing
+  // A browser goes past the entries that were made before somebody touched the page.
+  if (moving || blocked || navigator.userActivation?.hasBeenActive === false) return
+  while (entry() < depth()) history.pushState({ artip: entry() + 1 }, '')
+  if (entry() === depth()) return
+  moving = setTimeout(() => { moving = null }, 1000) // a player on the page may have entries of its own
+  history.go(depth() - entry())
+}
+function visit(way) {
+  const [page, step] = way.at(-1)
+  go(page)
+  if (step) setStage(step)
+  trail = way
+}
+history.scrollRestoration = 'manual'
+document.addEventListener('click', settle)
+window.addEventListener('popstate', () => {
+  if (moving) clearTimeout(moving)
+  else while (depth() > entry()) sheet.open ? close() : visit(trail.slice(0, -1))
+  moving = null
+  settle()
+})
+// What is typed is kept a moment later, and at once when the page goes out of sight, see keep.js.
+let keeping = null, refused = false
+const keepSoon = () => { keeping ??= setTimeout(keepNow, 300) }
+function keepNow(calm = document.hidden) {
+  clearTimeout(keeping)
+  keeping = null
+  if (blocked) return
+  try {
+    keep(drafts, keptRow)
+    // Where nothing is kept, as after everything was cleared, there is no place to go back to.
+    keepPlace({ role: active, trail: drafts.size ? trail : [['ip', 0]], calm: calm === true })
+  } catch {
+    if (!refused) toast('浏览器没有自动保存这次修改，请点“存草稿”。')
+    refused = true
+  }
+}
+window.addEventListener('pagehide', () => keepNow(true))
+document.addEventListener('visibilitychange', () => {
+  keepNow()
+  if (news) catchUp()
+})
+// Another tab has changed something. It is taken over as soon as this one is seen and no sheet is open.
+let coming = null
+function hear() {
+  news = true
+  clearTimeout(coming)
+  coming = setTimeout(catchUp, 500) // somebody may be typing over there
+}
+async function catchUp() {
+  if (document.hidden) return
+  clearTimeout(coming)
+  await load()
+  if (sheet.open) return
+  news = false
+  const came = follow(drafts, keptRow, takeIn)
+  draw()
+  for (const role of came) agree(drafts, keptRow, role)
+  if (!current() || !drafts.get(undefined)?.script) return
+  await takeText(undefined, active) // typed here while the other tab made the first role
+  draw()
+}
+const takeIn = (role, kept) => drafts.set(role, blank(kept))
+// Somebody goes on where they were. After a breakdown the page opens at the text, because the
+// pictures of the later steps may have been too much for this device.
+function openLast() {
+  let last
+  try {
+    follow(drafts, keptRow, takeIn)
+    last = lastPlace()
+  } catch { /* this browser keeps nothing */ }
+  if (get(last?.role)?.kind === 'role') active = last.role
+  if (last?.calm) return visit(last.trail)
+  if (last) trail = last.trail
+  go(trail.at(-1)[0])
+}
+if (others) others.onmessage = hear
+window.addEventListener('storage', (e) => { if (!e.key || e.key.startsWith('artip-draft-')) hear() })
+window.addEventListener('pageshow', (e) => { if (e.persisted) hear() })
 function go(next) {
   if (blocked) return
   if (next !== tab) cancelSpeech?.()
@@ -6192,10 +6534,16 @@ function go(next) {
   tab = next
   draw()
   scrollTo(0, 0)
+  placed()
 }
 document
   .querySelectorAll('[data-tab]')
   .forEach((b) => (b.onclick = () => go(b.dataset.tab)))
+document.querySelector('header a').onclick = (e) => {
+  if (blocked || e.metaKey || e.ctrlKey || e.shiftKey) return
+  e.preventDefault()
+  go('ip')
+}
 $('newRole').onclick = () => roleForm()
 $('rename').onclick = () => roleForm(true)
 $('account').onclick = $('settings').onclick = settings
@@ -6237,9 +6585,30 @@ async function published() {
   if (![name, date].every((x) => typeof x === 'string') || !Array.isArray(notes)) throw Error()
   return { name, date, notes: notes.map(String), newer: name !== version }
 }
+// The new version is fetched as a whole beside this one. It takes over when it is complete, see sw.js.
+const next = (reg) => new Promise((ok, no) => {
+  const coming = reg.installing || reg.waiting
+  const look = () => !coming || coming.state === 'redundant' ? no(Error('新版本没有取回完整，当前版本可以继续用。请检查网络，过几分钟再试。'))
+    : coming.state === 'installed' && ok(coming)
+  coming?.addEventListener('statechange', look)
+  look()
+})
 async function reload() {
+  const reg = await navigator.serviceWorker?.getRegistration('/artip/')
+  if (reg?.active && navigator.serviceWorker.controller) {
+    await reg.update().catch(() => {})
+    if (reg.installing || reg.waiting || (await published()).newer) {
+      const ready = await next(reg)
+      await new Promise((ok, no) => {
+        navigator.serviceWorker.addEventListener('controllerchange', ok, { once: true })
+        navigator.serviceWorker.addEventListener('message', (e) => e.data === 'busy' && no(Error('还有别的 ArtIP 页面开着。请先关掉它们，再点一次。')), { once: true })
+        ready.postMessage('go')
+      })
+    }
+    return location.reload()
+  }
   await Promise.all(['app.js', 'app.css', 'render.js', 'speech.js', 'policy.js', 'mediabunny.js', 'index.html',
-    'services.js', 'connect.js', 'own.js', 'talk.js', 'load.js', 'backdrop.js', 'cutout.js', 'cutout-worker.js', 'hear.js', 'hear-worker.js', 'look.js', 'music.js', 'finish.js', 'style.js', 'publish.js', 'judge.js', 'check.js']
+    'services.js', 'connect.js', 'orders.js', 'own.js', 'talk.js', 'load.js', 'backdrop.js', 'cutout.js', 'cutout-worker.js', 'hear.js', 'hear-worker.js', 'look.js', 'music.js', 'finish.js', 'style.js', 'publish.js', 'judge.js', 'check.js', 'keep.js', 'trouble.js']
     .map((name) => fetch('/artip/' + name, { cache: 'reload' }).catch(() => {})))
   location.reload()
 }
@@ -6292,6 +6661,7 @@ function lesson() {
   const film = Object.assign(media('video', '/artip/samples/demo.mp4'), { className: 'extract', poster: '/artip/samples/demo.jpg', preload: 'none' })
   film.onerror = () => film.remove() // a studio of one's own has no sample film
   show('新手教程', film, el('p', 'meta', '示例片由 AI 生成，人物是虚构的，声音和画面都不是真实拍摄。'),
+    ...(worker('talk') ? [] : [el('p', 'tip', '没有 AI 账号也能做：导入自己的视频，剪辑、换背景、加字幕和配乐，再导出成片。'), button('从视频创建 IP', pickMovie)]),
     ...lessons.map(([title, text, picture], i) => el('div', 'step', Object.assign(el('img'), { src: '/artip/samples/' + picture + '.jpg', alt: '', loading: 'lazy' }), el('div', '', el('b', '', i + 1 + ' ' + title), el('p', 'meta', text + (i === 1 && !worker('talk') ? '第一次要先连上你自己的 AI 账号，页面会一步步说明。' : ''))))),
     el('div', 'do', button('开始做一条', () => start('talk'), 'primary')))
 }
@@ -6303,8 +6673,19 @@ $('report').onclick = () => show('投诉与举报',
   el('ol', 'notes', ...['作品的链接或截图，发布的平台和时间', '侵犯了谁的什么权利，你和当事人是什么关系。请先不要发身份证照片', '你的联系方式'].map((x) => el('li', '', x))),
   el('p', 'tip', '收到后 3 个工作日内回复，15 个工作日内给出结果。ArtIP 不保存也不公开任何人的作品，已经发布的内容请同时向发布它的平台投诉，由平台下架。'),
   ...mail('?subject=' + encodeURIComponent('投诉与举报') + '&body=' + encodeURIComponent('作品链接，发布的平台和时间：\n\n侵犯了谁的什么权利，我和当事人的关系：\n\n我的联系方式：\n')))
-document.addEventListener('focusin', (e) => {
-  if (e.target.matches('input,textarea,select'))
+// A text that was copied here comes back without its last line, which is neither shown nor said: the film has its own mark.
+document.addEventListener('paste', (e) => {
+  const text = e.clipboardData?.getData('text/plain') || ''
+  if (e.defaultPrevented || e.target.tagName !== 'TEXTAREA' || !text.includes(textMark) || !document.execCommand('insertText', false, unmarked(text))) return
+  e.preventDefault()
+  if (e.target === $('script')) draft().ai = true
+})
+// The browser's own menu would save what is played without its marks.
+document.addEventListener('contextmenu', (e) => { if (e.target.matches('video,audio')) e.preventDefault() })
+// The keyboard of a phone covers half of the screen. With a mouse a page that moves under it leads to
+// a click on something else.
+if (matchMedia('(pointer: coarse)').matches) document.addEventListener('focusin', (e) => {
+  if (e.target.matches('textarea,input:not([type=checkbox],[type=file],[type=range])'))
     setTimeout(() => {
       if (e.target === document.activeElement)
         e.target.scrollIntoView({ block: 'center' })
@@ -6313,8 +6694,11 @@ document.addEventListener('focusin', (e) => {
 // What the parts of the page that live in files of their own need from this one. They are
 // loaded when they are first used: (await import('/artip/name.js')).open(kit).
 const kit = {
-  filedModels, takeButton, takeOut, el, icon, on, button, show, close, ask, toast, error, body, consent, likeness, picker, captureScope, media, download, pause, taskRows, shortNote, minutes, frameQuality, referenceWindow, wave,
-  // A clip that was ordered elsewhere is noted at once, and shown if its sheet is still open.
+  filedModels, takeButton, takeOut, el, icon, on, button, show, close, ask, toast, error, body, consent, likeness, picker, captureScope, media, stamped, download, pause, taskRows, shortNote, minutes, frameQuality, referenceWindow, wave,
+  // The films that are being made. orders.js looks after those of a visitor's own service.
+  tasks: { list: videoTasks, keep: keepVideoTasks, changed() { labelStudio(); cloudList() } },
+  labelled, inspect: videoReview, talkAgain, turn(role) { active = role; draw() },
+  // A clip that the owner's Mac makes is noted at once, and shown if its sheet is still open.
   follow(task, key) {
     task.created = Date.now()
     try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
@@ -6362,9 +6746,9 @@ const kit = {
   backdrops: () => all('image').filter((x) => x.role === active && x.backdrop),
   goods: () => all('image').filter((x) => x.role === active && x.goods),
   async keepGoods(file) {
-    await createImageBitmap(file).then((x) => x.close()).catch(() => { throw Error('这张图片无法读取，请换一张。') })
-    const id = uid()
-    await save({ id, role: active, kind: 'image', goods: true, name: '商品-' + file.name, created: Date.now(), blob: file })
+    await createImageBitmap(file).then((x) => x.close()).catch(() => { throw Error(unreadable('image', file.name)) })
+    const id = uid(), made = await (await reader()).markedPicture(file)
+    await save({ id, role: active, kind: 'image', goods: true, ...(made ? { design: true } : {}), name: '商品-' + file.name, created: Date.now(), blob: file })
     return id
   },
 }
@@ -6381,13 +6765,13 @@ async function checkBrowser() {
 try {
   await dbOpen()
   await load()
-  go('ip')
+  openLast()
   markOldPictures().catch(() => {})
   setTimeout(() => {
     checkBrowser()
     // The page still opens when its host cannot be reached, see sw.js.
     if (!androidApp && navigator.serviceWorker && (location.protocol === 'https:' || location.hostname === 'localhost'))
-      navigator.serviceWorker.register('/artip/sw.js').then(() => navigator.serviceWorker.ready).then((x) => x.active.postMessage({ version })).catch(() => {})
+      navigator.serviceWorker.register('/artip/sw.js').then(next).then((x) => x.postMessage({ version })).catch(() => {})
     published().then((x) => { if (x.newer && !sheet.open) toast('有新版本 ' + x.name + '，在“我的”里点版本更新') }).catch(() => {})
   }, 1500)
 } catch {
