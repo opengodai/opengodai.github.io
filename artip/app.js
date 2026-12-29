@@ -1,6 +1,6 @@
 import { review, severe, adopted, provenance } from './policy.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.9.0',
+  version = '0.9.1',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -6285,10 +6285,10 @@ const lessons = [
   ['加字幕，保存成片', '看完点“加字幕，保存成片”，在“作品”里下载。发布时请勾选“内容由 AI 生成”。', 'knit'],
 ]
 function lesson() {
-  const film = Object.assign(media('video', '/artip/samples/demo.mp4'), { className: 'extract', poster: '/artip/samples/hero.jpg', preload: 'none' })
+  const film = Object.assign(media('video', '/artip/samples/demo.mp4'), { className: 'extract', poster: '/artip/samples/demo.jpg', preload: 'none' })
   film.onerror = () => film.remove() // a studio of one's own has no sample film
   show('新手教程', film, el('p', 'meta', '示例片由 AI 生成，人物是虚构的，声音和画面都不是真实拍摄。'),
-    ...lessons.map(([title, text, picture], i) => el('div', 'step', Object.assign(el('img'), { src: '/artip/samples/' + picture + '.jpg', alt: '', loading: 'lazy' }), el('div', '', el('b', '', i + 1 + ' ' + title), el('p', 'meta', text)))),
+    ...lessons.map(([title, text, picture], i) => el('div', 'step', Object.assign(el('img'), { src: '/artip/samples/' + picture + '.jpg', alt: '', loading: 'lazy' }), el('div', '', el('b', '', i + 1 + ' ' + title), el('p', 'meta', text + (i === 1 && !worker('talk') ? '第一次要先连上你自己的 AI 账号，页面会一步步说明。' : ''))))),
     el('div', 'do', button('开始做一条', () => start('talk'), 'primary')))
 }
 $('lesson').onclick = $('help').onclick = lesson

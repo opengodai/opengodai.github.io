@@ -4,7 +4,7 @@
 const own = '/artip/', name = 'artip-page', most = 4e6
 const needed = ['', 'app.css', 'app.js', 'app.webmanifest', 'backdrop.js', 'check.js', 'connect.js', 'cutout-worker.js', 'cutout.js', 'dove.png', 'editor.txt', 'finish.js', 'hear-worker.js', 'hear.js', 'icon-192.png', 'judge.js', 'load.js',
   'look.js', 'mediabunny.js', 'music.js', 'own.js', 'policy.js', 'publish.js', 'render.js', 'services.js', 'speech.js', 'style.js', 'style.txt', 'talk.js',
-  ...['studio', 'tea', 'garden', 'ink', 'plain'].flatMap((x) => ['rooms/' + x + '.jpg', 'rooms/' + x + '-wide.jpg']), ...['hero', 'stand', 'sit', 'suit', 'grey', 'shirt', 'linen', 'knit', 'denim', 'camel', 'work', 'lin', 'chen'].map((x) => 'samples/' + x + '.jpg')]
+  ...['studio', 'tea', 'garden', 'ink', 'plain'].flatMap((x) => ['rooms/' + x + '.jpg', 'rooms/' + x + '-wide.jpg']), ...['hero', 'stand', 'sit', 'suit', 'grey', 'shirt', 'linen', 'knit', 'denim', 'camel', 'work', 'lin', 'chen', 'demo'].map((x) => 'samples/' + x + '.jpg')]
 
 self.addEventListener('install', () => self.skipWaiting())
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()))
