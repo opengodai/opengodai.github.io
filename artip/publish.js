@@ -60,6 +60,7 @@ export async function open(kit, job) {
   const choose = (rail, tile) => { for (const b of rail.children) b.setAttribute('aria-pressed', String(b === tile)) }
   title.oninput = () => paint()
   const save = button('保存封面', async () => {
+    if (kit.severe(title.value)) throw Error('标题包含高风险内容，请先修改。')
     const file = new File([await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .94))], name + '-封面.jpg', { type: 'image/jpeg' })
     if (made) return kit.takeOut(file, 'image', file.name)
     const url = URL.createObjectURL(file), link = kit.download(url, file.name)

@@ -54,7 +54,10 @@ export function open(kit, { now, need = '', then, changed }) {
   async function clear() {
     const key = kit.token, list = await voices(now)
     if (key !== kit.token) return
-    if (!list.length) return toast('百炼里没有 ArtIP 存的声音')
+    if (!list.length) {
+      localStorage.removeItem('artip-voices')
+      return toast('百炼里没有 ArtIP 存的声音')
+    }
     kit.ask('删除存在百炼的声音', '你的百炼账号里有 ' + list.length + ' 个由 ArtIP 提取的声音。删除后，下次口播会重新提取，不影响已经做好的作品。', async () => {
       for (const id of list) await dropVoice(now, id)
       localStorage.removeItem('artip-voices')

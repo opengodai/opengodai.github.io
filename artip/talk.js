@@ -63,7 +63,10 @@ const letters = (text) => text.replace(/[\s，。？！、…；：,.!?;:“”"
 export const speakSeconds = (text) => letters(text) / 4.3
 // The voice gets the words as they should sound.
 const asSpoken = (text, says = []) => says.reduce((t, [a, b]) => t.replaceAll(a, b), text)
-const shownParts = (text) => (text.match(/[^，。！？；：、,!?;:\n]+[，。！？；：、,!?;:\n]*/gu) || [text]).map((x) => x.replace(/[，。；：、,;:\s]+$/u, '').trim()).filter((x) => letters(x))
+// A mark between digits, as in 9:30 or 1,999, belongs to the number, and a closing quotation mark to
+// what it closes. The Mac does not cut at 、, see talkUnits() in talk_command.go.
+const cuts = /(?:\d[,:：](?=\d)|[^，。！？；：、,!?;:\n])+[，。！？；：、,!?;:\n]*[”’」』）]*/gu, cutsOnMac = /(?:\d[,:：](?=\d)|[^，。！？；：,!?;:\n])+[，。！？；：,!?;:\n]*[”’」』）]*/gu
+const shownParts = (text, at = cuts) => (text.match(at) || [text]).map((x) => x.replace(/[，。；：、,;:\s]+$/u, '').trim()).filter((x) => letters(x))
 // Cuts a text at the ends of its sentences into pieces that one clip can hold.
 export function pieces(text, most) {
   const out = [], add = (part) => {
@@ -73,7 +76,7 @@ export function pieces(text, most) {
   }
   for (const sentence of text.replace(/\s*\n\s*/g, '\n').match(/[^。！？!?；;\n]+[。！？!?；;\n]*/gu) || []) {
     if (letters(sentence) <= most) { add(sentence); continue }
-    for (const part of sentence.match(/[^，,、：:]+[，,、：:。！？!?；;\n]*/gu) || []) {
+    for (const part of sentence.match(/(?:\d[,:：](?=\d)|[^，,、：:])+[，,、：:。！？!?；;\n]*/gu) || []) {
       if (letters(part) > most) throw Error('这句话太长，中间要有逗号或句号：' + part.trim().slice(0, 18) + '…')
       add(part)
     }
@@ -129,6 +132,7 @@ const mac = (kit) => {
     limit: () => far && 95e6, // the way through the internet takes no more
     price: (seconds) => kit.minutes(Math.round(kit.studio.localVideo.seconds[10] * 1.7 * Math.max(1, seconds / 10))),
     busy: '期间电脑会比较忙。',
+    clip: (x) => Math.max(4, Math.ceil((x.seconds || 0) + .75)), // filmLength() in studio_talk.go
     async take(film, signal, tell) {
       tell(far ? '正在把视频传到工作室并提取形象，网络慢时要几分钟…' : '正在从视频里提取形象，约半分钟…')
       return { id: (await request('video', film.blob, signal)).talk_id }
@@ -138,7 +142,7 @@ const mac = (kit) => {
       for (const [part, text] of list.entries()) {
         tell('正在用视频里的声音读新台词' + (list.length > 1 ? '，第 ' + (part + 1) + ' 段，共 ' + list.length + ' 段' : '') + '，约 40 秒…')
         const more = list.length > 1 ? { part } : {}
-        const { heard, parts, seconds } = await request('voice', { talk_id: work.id, text: asSpoken(text, wish.says), ...more, ...(again ? { again: true } : {}) }, signal), right = shownParts(text)
+        const { heard, parts, seconds } = await request('voice', { talk_id: work.id, text: asSpoken(text, wish.says), ...more, ...(again ? { again: true } : {}) }, signal), right = shownParts(text, cutsOnMac)
         out.push({ text, heard, parts: wish.says?.length && right.length === parts.length ? parts.map((x, i) => ({ ...x, text: right[i] })) : parts, seconds, sound: await request('file', { talk_id: work.id, name: 'voice', ...more }, signal, 'blob') })
       }
       return out
@@ -164,6 +168,7 @@ const REST = .4 // seconds after the last word, in which the mouth closes
 const cloud = (kit, conn) => ({
   id: conn.service, own: conn.service, most: 55, pieces: 5, total: 15, can: { own: true, words: true, moods: true, shapes: true, few: true, sharp: true, hair: true, rate: true, voices: true, goods: true },
   limit: () => 0,
+  clip: (x) => Math.max(2, Math.ceil(x.seconds)), // as startTalk() orders it
   price: (seconds, wish) => yuan(prices[conn.service].talk[wish.sharp] * seconds),
   busy: '费用计入你自己的' + services[conn.service].name + '账户，按 2026 年 12 月 29 日的标价估算。',
   take: async (film, signal) => ({ faces: await bestPictures(kit, film.blob, signal) }),
@@ -191,10 +196,10 @@ const cloud = (kit, conn) => ({
 // The voice of a video is made once and stays in the account of the visitor.
 export async function filmVoice(kit, conn, film, signal, tell) {
   const known = saidBefore()[film.id]
-  if (known?.service === conn.service) return known.voice
+  if (known?.root === conn.root) return known.voice // another account does not have it
   tell('正在从视频里提取声音，约半分钟…')
   const voice = await cloneVoice(conn, await speech(kit, film, signal), signal)
-  localStorage.setItem('artip-voices', JSON.stringify({ ...saidBefore(), [film.id]: { service: conn.service, voice } }))
+  localStorage.setItem('artip-voices', JSON.stringify({ ...saidBefore(), [film.id]: { root: conn.root, voice } }))
   return voice
 }
 function saidBefore() {
@@ -454,13 +459,16 @@ export function open(kit, conn) {
     if (wish.room === 'own' && !wish.place) throw Error('请先在 IP 页导入一张没有人的场景图片。')
     if (wish.wear === 'own' && (!wish.look || kit.severe(wish.look))) throw Error('请写出想穿的衣服。')
     if (!film) throw Error('这段视频已经不在素材库里，请重新选择。')
-    if (!invented() && !grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
+    if (!invented() && !grant.box.checked) {
+      grant.node.scrollIntoView?.({ block: 'center' })
+      throw Error('请先确认可以使用这个形象和声音。')
+    }
     if (by.limit() && work?.source !== film.id && film.blob.size > by.limit())
       throw Error('这段视频超过 95 MB，经公网传不到工作室。请截取 30 秒左右说话清楚的一段，重新导入后再试。')
     // groups says which pieces belong to one text.
     const list = [], groups = texts(text).map((one) => {
       const cut = pieces(one, by.most), from = list.length
-      if (cut.length > by.pieces || speakSeconds(one) > 58) throw Error('台词太长。' + (by.pieces > 1 ? '一条口播最长约 60 秒，请控制在 240 个字以内。' : '一段最长约 11 秒，请控制在 45 个字以内。'))
+      if (cut.length > by.pieces || speakSeconds(one) > 58) throw Error('台词太长。' + (by.pieces > 1 ? '一条口播最长约 60 秒，请控制在 200 个字以内。' : '一段最长约 11 秒，请控制在 45 个字以内。'))
       list.push(...cut)
       return { text: one, from, to: list.length }
     })
@@ -484,6 +492,9 @@ export function open(kit, conn) {
         work.said = await by.say(work, list, { ...wish, says: last.says }, again === 'voice', signal, tell)
         Object.assign(work, { spoken, groups, ordered: [] })
       }
+      // Every clip has whole seconds, so together they last longer than the words. joinClips() takes 60.
+      const sums = groups.map((g) => work.said.slice(g.from, g.to).reduce((n, x) => n + by.clip(x), 0)), at = sums.findIndex((n) => n > 60)
+      if (at >= 0) throw Error((sums.length > 1 ? '第 ' + (at + 1) + ' 条' : '') + '台词读出来，各段视频接起来有 ' + sums[at] + ' 秒，最长只能 60 秒。请缩短台词' + (can.rate ? '，或把语速调快一些' : '') + '。')
       // The picture stays while only the words change: what is drawn in it comes out differently each time.
       if (again === 'picture' || !work.picture || work.drawn !== drawn(wish)) {
         delete work.picture

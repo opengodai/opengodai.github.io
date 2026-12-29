@@ -75,7 +75,7 @@ function explain(service, status, text) {
   ]
   const row = rows.find(([hit]) => hit)
   if (row) return problem(row[1], row[2])
-  return problem(status >= 500 ? 'busy' : 'refused', name + (status >= 500 ? '暂时出错，请稍后再试。' : '没有接受这次请求。') + (message ? '（' + message.slice(0, 160) + '）' : ''))
+  return Object.assign(problem(status >= 500 ? 'busy' : 'refused', name + (status >= 500 ? '暂时出错，请稍后再试。' : '没有接受这次请求。') + (message ? '（' + message.slice(0, 160) + '）' : '')), { unclear: status >= 500 && status !== 503 })
 }
 
 // One request. A connection that breaks and a refusal by a gateway look the same to a page.
@@ -107,7 +107,7 @@ async function call({ service, key }, url, { body, headers = {}, signal, seconds
     signal?.removeEventListener('abort', give)
   }
 }
-// A service that is busy is asked again a few times. Nothing was started, so nothing is paid twice.
+// A service that is busy is asked again a few times.
 async function patient(run, signal, pauses = [3, 8, 20]) {
   for (let n = 0; ; n++) {
     try { return await run() } catch (err) {
@@ -116,6 +116,12 @@ async function patient(run, signal, pauses = [3, 8, 20]) {
     }
   }
 }
+// After an unclear answer to an order the clip may be on its way, so it is not given again.
+const once = (conn, run) => run().catch((err) => {
+  if (err.kind !== 'network' && !err.unclear) throw err
+  const name = services[conn.service].name
+  throw problem('unclear', name + '没有明确回答，任务可能已经创建。请先在' + name + '的控制台查看，再决定是否重新提交。')
+})
 // Server-sent events: one JSON object after each "data:".
 async function events(res, service) {
   const text = new TextDecoder(), list = [], reader = res.body.getReader()
@@ -277,10 +283,10 @@ export async function speak(conn, { voice, text, mood = '', rate = 1, signal }) 
 // already there when the service has made it itself.
 export async function startTalk(conn, { picture, sound, url, seconds, words, size = '720P', signal }) {
   const use = models.bailian.talk, face = await dataURL(picture), driving = url || await upload(conn, sound, '.mp3', use, signal)
-  const reply = await patient(() => call(conn, conn.root + '/api/v1/services/aigc/video-generation/video-synthesis', { signal, seconds: 120, headers: { 'X-DashScope-Async': 'enable', ...(url ? {} : { 'X-DashScope-OssResourceResolve': 'enable' }) }, body: {
+  const reply = await patient(() => once(conn, () => call(conn, conn.root + '/api/v1/services/aigc/video-generation/video-synthesis', { signal, seconds: 120, headers: { 'X-DashScope-Async': 'enable', ...(url ? {} : { 'X-DashScope-OssResourceResolve': 'enable' }) }, body: {
     model: use, input: { prompt: words, media: [{ type: 'first_frame', url: face }, { type: 'driving_audio', url: driving }] },
     parameters: { resolution: size, duration: Math.min(15, Math.max(2, Math.ceil(seconds))), prompt_extend: false, watermark: false },
-  } }), signal)
+  } })), signal)
   return started(reply.output?.task_id, use)
 }
 const started = (id, use) => {
@@ -288,19 +294,20 @@ const started = (id, use) => {
   return { id, model: use }
 }
 
-// A clip from words, or from words and a first picture.
+// A clip from words, or from words and a first picture. Closing the sheet must not cut the order
+// off, or the number of a clip that is paid would be lost.
 export async function startFilm(conn, { words, shape = '9:16', seconds = 10, size = '720P', picture, signal }) {
   const use = models[conn.service].film, first = picture && await dataURL(picture)
   if (conn.service === 'bailian') {
-    const reply = await patient(() => call(conn, conn.root + '/api/v1/services/aigc/video-generation/video-synthesis', { signal, seconds: 120, headers: { 'X-DashScope-Async': 'enable' }, body: {
+    const reply = await patient(() => once(conn, () => call(conn, conn.root + '/api/v1/services/aigc/video-generation/video-synthesis', { seconds: 120, headers: { 'X-DashScope-Async': 'enable' }, body: {
       model: use, input: { prompt: words, ...(first ? { media: [{ type: 'first_frame', url: first }] } : {}) },
       parameters: { resolution: size, ratio: first ? 'adaptive' : shape, duration: seconds, audio: true, watermark: false },
-    } }), signal)
+    } })), signal)
     return started(reply.output?.task_id, use)
   }
-  const reply = await call(conn, conn.root + '/v1/videos', { signal, seconds: 200, body: {
+  const reply = await once(conn, () => call(conn, conn.root + '/v1/videos', { seconds: 200, body: {
     model: use, prompt: words, seconds: String(seconds), size: '720P', n: 1, ...(first ? { mode: 'keyframe', first_frame: first } : { mode: 'text', aspect_ratio: shape }),
-  } })
+  } }))
   return started(reply.video_id || reply.task_id || reply.id, use)
 }
 

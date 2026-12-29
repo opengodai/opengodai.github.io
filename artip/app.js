@@ -1,6 +1,6 @@
 import { review, severe, adopted, provenance } from './policy.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.9.1',
+  version = '0.9.2',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -43,7 +43,8 @@ function on(e, fn) {
     try {
       await fn()
     } catch (err) {
-      error(err)
+      // Whoever closes a sheet, or goes on to another, has stopped its work and needs no message.
+      if (e.isConnected || err?.name !== 'AbortError') error(err)
     } finally {
       e.disabled = false
     }
@@ -71,8 +72,9 @@ function error(e) {
       : e.message || String(e)
   if (!sheet.open) return toast(msg)
   body.querySelector('.error')?.remove()
-  const p = el('p', 'error', msg)
-  body.append(p)
+  const p = el('p', 'error', msg), bar = body.querySelector('.do')
+  // The bar of a long sheet lies over its lower edge. While it is there, it carries the message.
+  ;(bar?.getBoundingClientRect().bottom > innerHeight / 2 ? bar : body).append(p)
   p.scrollIntoView({ block: 'nearest' })
 }
 function clearSheet() {
@@ -5217,6 +5219,8 @@ function talkFits(film, line) {
 function useTalk(film, line) {
   if (!film || !talkFits(film, line)) return false
   const d = draft()
+  // A title belongs to its words, and goes with them.
+  if (d.title && ![line, talkRows(film)].includes(d.script.trim())) d.title = ''
   startShape(d, film)
   Object.assign(d, { visual: film.id, reference: film.id, speaker: 'original', seconds: startLength(film), ...(d.font === 'off' ? { font: 'clean' } : {}) })
   writeText(talkRows(film) || line)
@@ -6315,6 +6319,7 @@ const kit = {
     task.created = Date.now()
     try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
     if (key === token || task.unsaved) videoTask(task)
+    else if (key) toast('已经提交，可以从“AI 生成视频”查看进度')
   },
   // Pictures by Agnes through the owner's Mac.
   agnes: {
