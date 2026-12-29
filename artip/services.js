@@ -252,6 +252,8 @@ export async function voices(conn, signal) {
 export const dropVoice = (conn, id, signal) =>
   call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'delete_voice', voice_id: id } }, signal })
 
+// Voices that 百炼 brings along: https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list
+export const readyVoices = [['longanlingxin_v3.1', '龙安灵心（女声）'], ['longanhuan_v3.1', '龙安欢（女声）'], ['longanfengyue_v3.1', '龙安风悦（女声）'], ['xunanchuan_v3.1', '许南川（男声）']]
 // Speaks a text. Returns the sound, the address where the service keeps it for a day, and when
 // each word is heard.
 export async function speak(conn, { voice, text, mood = '', rate = 1, signal }) {

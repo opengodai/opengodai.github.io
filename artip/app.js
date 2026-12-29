@@ -1,6 +1,6 @@
-import { policyHits, severe, provenance } from './policy.js'
+import { review, severe, adopted, provenance } from './policy.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.7.0',
+  version = '0.8.0',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -1200,7 +1200,7 @@ function ipPage() {
   $('rename').hidden = !r
   $('cover').querySelector('img')?.remove()
   // Without a picture of one's own the card shows what can come out.
-  const face = assets('image')[0], speaks = !androidApp && !!worker('talk') && assets('video').some((x) => !x.design || x.example)
+  const face = assets('image')[0], speaks = !androidApp && !!worker('talk') && (!face || assets('video').some((x) => !x.design || x.example))
   $('cover').prepend(media('image', face ? src(face) : '/artip/samples/hero.jpg', face ? r.name : 'AI 示例人物'))
   $('coverTitle').replaceChildren(
     ...(r ? [r.name] : androidApp ? ['创建你的', el('br'), 'IP 角色'] : ['让人物', el('br'), '说出新台词']),
@@ -1628,7 +1628,7 @@ async function generate() {
       audio.kind !== (d.speaker === 'original' ? 'video' : 'voice')))
     throw Error('所选音轨不可用，请重新选择或明确选择无声。')
   const clip = visual.kind === 'video' && visual.design, dumb = clip && !visual.talk
-  if (!d.script.trim() && !(d.font === 'off' && visual.kind === 'video' && d.speaker === (dumb ? 'mute' : 'original')))
+  if (!d.script.trim() && !(d.font === 'off' && visual.kind === 'video' && (d.speaker === (dumb ? 'mute' : 'original') || (d.speaker === 'mute' && d.music))))
     throw Error('请填写文案，或选择' + (dumb ? '无声' : '原视频声音') + '并关闭字幕。')
   if (
     (!d.cuts && !Number.isInteger(+d.seconds)) ||
@@ -1638,6 +1638,7 @@ async function generate() {
     throw Error('时长应为 1 至 60 秒的整数')
   const issue = voiceIssue(d, audio)
   if (issue) throw Error(issue)
+  if (d.title && (severe(d.title) || review(d.title).some((x) => x.blocked))) throw Error('标题包含高风险内容，请先修改。')
   const progress = el('progress'),
     status = el('p', 'tip', '准备本机编码器…'),
     hint = el('p', 'meta', '请保持页面在前台。关闭此窗口将取消生成。')
@@ -2845,73 +2846,6 @@ const instructions = [
   'light',
   'props',
 ]
-const phrases = [
-  [
-    /国家级|最高级|最佳|全网第一|世界第一|全国第一|最顶级|最强|独一无二|绝无仅有|史上最/gu,
-    '绝对化表述',
-    '核对具体语境、范围与依据。介绍可验证的产品特点，避免无依据的排名。',
-    '',
-  ],
-  [
-    /全网最低价?|历史最低价?|全网最便宜|最低价|原价\s*\d+元|最后[一二三四五六七八九十\d]+件|仅限今天/gu,
-    '促销与比价',
-    '核对比较范围、价格记录、库存和活动截止时间，无法证实时删除该承诺。',
-    null,
-  ],
-  [
-    /包治百病|根治|药到病除|治愈率|永久治愈|无副作用|零副作用|治疗失眠|降血糖|抗癌/gu,
-    '疾病与功效',
-    '核对产品类别与批准范围。不要将普通商品宣传为治疗手段，特殊品类请人工审核。',
-    null,
-  ],
-  [
-    /保本保息|稳赚不赔|稳赚不亏|保证收益|零风险|无风险|躺赚|年化收益保证/gu,
-    '投资与收益',
-    '移除收益保证，说明实际条件和风险。',
-    null,
-  ],
-  [
-    /包过|保证通过|保录取|百分百通过|保证升学|保证就业/gu,
-    '教育与培训',
-    '避免对考试结果、录取或就业作保证，改为介绍课程内容。',
-    null,
-  ],
-  [
-    /100\s*[%％](?:有效|安全|成功|正品|通过)|百分之百(?:有效|安全|成功)|人人有效|立刻见效|保证有效|无效退款/gu,
-    '效果承诺',
-    '核对证据、适用条件及售后条款，避免无条件承诺。',
-    null,
-  ],
-  [
-    /权威认证|专家推荐|销量冠军|销量领先|官方指定|国家认证|万人推荐/gu,
-    '背书与数据',
-    '核验数据来源、授权和适用范围，缺少依据请删除。',
-    null,
-  ],
-  [
-    /加我微信|加微信|私信领福利|扫码加群|站外交易|私下转账/gu,
-    '引流与交易',
-    '核对当前平台的经营及导流规则，优先使用平台允许的交易入口。',
-    null,
-  ],
-  [
-    /1[3-9]\d{9}(?!\d)|\d{17}[\dXx](?!\d)/gu,
-    '个人信息',
-    '请确认确需披露并具备授权，优先移除个人信息。',
-    '[已隐去]',
-  ],
-]
-function review(text) {
-  const list = policyHits(text)
-  for (const [pattern, title, reason, replacement] of phrases) {
-    for (const m of text.matchAll(pattern)) {
-      if (title === '个人信息' && m.index && /\d/.test(text[m.index - 1]))
-        continue
-      list.push({ word: m[0], start: m.index, title, reason, replacement })
-    }
-  }
-  return list.sort((a, b) => a.start - b.start)
-}
 function checkpoints(d) {
   const hits = review(d.script)
   const blocked = severe(d.script) || hits.some((x) => x.blocked)
@@ -2985,8 +2919,8 @@ function checkSheet(after) {
   const d = draft(),
     text = d.script,
     hits = review(text),
-    blocked = severe(text) || hits.some((x) => x.blocked),
     snapshot = renderSnapshot(d)
+  let blocked = severe(text) || hits.some((x) => x.blocked)
   const key = show(
     '发布前检查',
     el(
@@ -3010,6 +2944,20 @@ function checkSheet(after) {
     if (drafts.get(active) !== d || text !== d.script || renderSnapshot(d) !== snapshot) staleData()
     return true
   }
+  const rewrite = (value) => {
+    if (!valid()) return
+    writeText(value)
+    checkSheet()
+  }
+  // Whoever understands the whole text says so above the list of words. It takes some seconds.
+  const meaning = el('div')
+  body.append(meaning)
+  if (text.trim() && !androidApp) import('/artip/check.js').then(({ tell }) => tell(kit, text, meaning, {
+    change: (start, end, words) => rewrite(text.slice(0, start) + words + text.slice(end)),
+    stop() { blocked = true; body.querySelector('.goOn')?.remove() },
+  })).catch(() => {})
+  const ready = hits.filter((x) => x.replacement).length
+  if (ready) body.append(button('全部采用建议（' + ready + ' 处）', () => rewrite(adopted(text)), 'primary'))
   function appendHit(hit) {
     const { word, start, title, reason, replacement } = hit,
       end = start + word.length
@@ -3032,11 +2980,7 @@ function checkSheet(after) {
       edit,
     )
     row.append(
-      button('应用修改', () => {
-        if (!valid()) return
-        writeText(text.slice(0, start) + edit.value + text.slice(end))
-        checkSheet()
-      }),
+      button('应用修改', () => rewrite(text.slice(0, start) + edit.value + text.slice(end))),
       button('定位原文', () => {
         if (!valid()) return
         close()
@@ -3084,7 +3028,7 @@ function checkSheet(after) {
         if (!valid()) return
         close()
         return after()
-      }, 'primary'))
+      }, 'primary goOn'))
     else body.append(button('返回编辑', close, 'primary'))
   }
   appendBatch()
@@ -3508,9 +3452,14 @@ function checkCut(d) {
   const lines = d.script.split('\n')
   if (lines.length !== d.cuts.length || (lines.some((s) => !s.trim()) &&
       !(d.cuts.length === 1 && d.font === 'off' &&
-        d.speaker === (get(d.visual)?.design && !get(d.visual).talk ? 'mute' : 'original'))))
+        (d.speaker === (get(d.visual)?.design && !get(d.visual).talk ? 'mute' : 'original') || (d.speaker === 'mute' && d.music)))))
     throw Error('请保持一行对应一句。删句请点“调整片段”。')
   if (get(d.visual)?.kind !== 'video') throw Error('分段剪辑需要原视频')
+}
+// What is wrong with a text, in one line for the message that stops it.
+const worst = (text) => {
+  const hit = review(text).find((x) => x.blocked)
+  return hit ? '：“' + (hit.word.length > 30 ? hit.word.slice(0, 29) + '…' : hit.word) + '”。' + hit.reason : ''
 }
 function runRender() {
   const d = draft(), film = get(d.visual)?.kind === 'video', clip = film && get(d.visual).design
@@ -3519,7 +3468,7 @@ function runRender() {
       appliedDirections.get(d) !== renderSnapshot(d))
     throw Error('有未核对的导演要求。请在镜头页解析并应用，或清空要求后按手动设置剪辑。')
   const dumb = clip && !get(d.visual).talk
-  if (!d.script.trim() && !(d.font === 'off' && film && d.speaker === (dumb ? 'mute' : 'original')))
+  if (!d.script.trim() && !(d.font === 'off' && film && (d.speaker === (dumb ? 'mute' : 'original') || (d.speaker === 'mute' && d.music))))
     throw Error('请填写文案，或选择' + (dumb ? '无声' : '原视频声音') + '并关闭字幕。')
   if (!get(d.visual)) throw Error('请先选择形象或视频')
   const issue = voiceIssue(d, get(d.speaker))
@@ -3531,7 +3480,7 @@ function runRender() {
     )
   )
     throw Error('请先补充模板中的【占位内容】')
-  if (severe(d.script)) throw Error('包含高风险内容，须先修改并重新检查')
+  if (severe(d.script)) throw Error('包含高风险内容，须先修改并重新检查' + worst(d.script))
   if (review(d.script).length) {
     const approved = renderSnapshot(d)
     return checkSheet(() => {
@@ -3882,8 +3831,8 @@ if (remoteStudio) {
 const imageStudioAvailable = location.origin === 'http://127.0.0.1:18299' || !!remoteStudio
 // An AI service that somebody has connected with a key of their own, see connect.js. It does
 // what the owner's Mac does not do.
-const serviceNames = { bailian: '阿里云百炼', agnes: 'Agnes AI' }, serviceDoes = { bailian: ['text', 'picture', 'film', 'talk', 'look'], agnes: ['text', 'picture', 'film', 'look'] }
-const aiWork = { text: 'AI 写文案', picture: 'AI 生成形象', film: 'AI 生成视频', talk: 'AI 口播', look: '分析视频风格' }
+const serviceNames = { bailian: '阿里云百炼', agnes: 'Agnes AI' }, serviceDoes = { bailian: ['text', 'picture', 'film', 'talk', 'look', 'voice'], agnes: ['text', 'picture', 'film', 'look'] }
+const aiWork = { text: 'AI 写文案', picture: 'AI 生成形象', film: 'AI 生成视频', talk: 'AI 口播', look: '分析视频风格', voice: 'AI 配音' }
 let own = (() => {
   if (androidApp) return null
   try {
@@ -3931,7 +3880,7 @@ function setStage(n, scroll = true) {
       button('改文案', () => setStage(0)),
     ),
     el('p', 'summary', d.script || (d.font === 'off' && d.speaker === 'original' ? (v?.talk ? 'AI 口播 · 无字幕' : '原片同期声 · 无字幕')
-      : d.font === 'off' && d.speaker === 'mute' && v?.kind === 'video' && v.design ? 'AI 生成画面 · 无声无字幕'
+      : d.font === 'off' && d.speaker === 'mute' && v?.kind === 'video' && (v.design || d.music) ? (v.design ? 'AI 生成画面' : '原片画面') + (d.music ? ' · 只有配乐，无字幕' : ' · 无声无字幕')
         : '还没有文案，请返回第一步输入。')),
     el(
       'small',
@@ -3941,7 +3890,7 @@ function setStage(n, scroll = true) {
         (v?.name || '未选画面') +
         ' · ' +
         (issue ? '配音待更新' : audio?.name ||
-          (d.speaker === 'original' ? (v?.talk ? '口播视频的声音' : '原声') : '无声 · 仅字幕')) +
+          (d.speaker === 'original' ? (v?.talk ? '口播视频的声音' : '原声') : d.music ? '没有人声' : '无声 · 仅字幕')) +
         (d.backdrop ? ' · 背景 ' + roomName(d) : ''),
     ),
   )
@@ -4927,8 +4876,10 @@ function videoSheet() {
     videoPending = true
     let task
     try {
+      const advice = await checked(text, control.signal)
       task = await submitVideo({ model, prompt: text, seconds: seconds.value,
         aspect_ratio: ratio.value, size: size.value }, control.signal, (t) => { status.textContent = t })
+      if (advice) task.advice = advice
     } catch (err) {
       if (key === token) throw err
       if (err === control.signal.reason) { // left while waiting for the next try
@@ -5071,16 +5022,19 @@ function shotSheet() {
     button('返回修改', () => localVideoSheet(data)))
 }
 async function startClip(data, idea, here, chinese) {
+  const advice = await checked(data.prompt)
   let reply
   try { reply = await videoRequest('videos', data) } catch (err) {
     throw err.lost ? Error('与本机工作室的连接中断，请检查它是否仍在运行。') : err
   }
   // The words stay with the row, also when the page is loaded again.
   const task = { id: reply.video_id, model: reply.model, seconds: reply.seconds, note: shortNote(idea), created: Date.now(),
-    idea, prompt: data.prompt, chinese, aspect_ratio: data.aspect_ratio }
+    idea, prompt: data.prompt, chinese, aspect_ratio: data.aspect_ratio, ...(advice ? { advice } : {}) }
   try { keepVideoTasks((rows) => [task, ...rows]) } catch { task.unsaved = true }
   if (here() || task.unsaved) videoTask(task)
 }
+// Before something is made: what must not be made stops with the reason, other advice is a line.
+const checked = async (text, signal) => (await import('/artip/check.js')).before(kit, text, signal)
 // Another try with the words of a clip that failed or did not please.
 function againButton(task) {
   return button('修改描述，再生成一段', () => {
@@ -5103,7 +5057,7 @@ function videoTask(task) {
   const later = el('p', 'meta', task.unsaved ? '本机无法保存任务记录，请保持窗口打开。编号 ' + task.id
       : here ? '可以关闭窗口，生成会继续。请让工作室保持运行，不要合上电脑。完成后 7 天内从“AI 生成视频”取回并保存。'
     : '可以关闭窗口，稍后从“AI 生成视频”继续查看。' + (task.own === 'bailian' ? '请在 24 小时内取回，之后会失效。' : ''))
-  const key = show('AI 视频任务', status, progress,
+  const key = show('AI 视频任务', status, progress, ...(task.advice ? [el('p', 'riskNote', task.advice)] : []),
     el('p', 'meta', [task.note, task.model, task.seconds + ' 秒'].join(' · ')), later,
     button('返回', () => start('film')),
     here ? dropButton(task, '停止或删除', '还在生成的会立即停止，已经生成但没有保存的视频会删除，不能恢复。') : button('移除任务记录', () => ask('移除任务记录',
@@ -5231,7 +5185,7 @@ function spokenParts(parts) {
 }
 // How a speaking clip was asked for, so that the next one can begin with the same settings.
 function askedFor(made) {
-  const kept = ['from', 'room', 'place', 'pose', 'wear', 'look', 'mood', 'hands', 'shape', 'desk', 'size', 'sharp', 'hair', 'rate', 'goods'].filter((k) => typeof made?.[k] === 'string' && made[k].length <= 200)
+  const kept = ['from', 'room', 'place', 'pose', 'wear', 'look', 'mood', 'hands', 'shape', 'desk', 'size', 'sharp', 'hair', 'rate', 'voice', 'goods'].filter((k) => typeof made?.[k] === 'string' && made[k].length <= 200)
   return kept.length ? { made: Object.fromEntries(kept.map((k) => [k, made[k]])) } : {}
 }
 async function talkAgain(clip) {
@@ -5501,18 +5455,14 @@ function pendingFilms() {
   }
 }
 function startSpeech() {
-  if (!androidApp && !imageStudioAvailable) return connection()
+  const visitor = !androidApp && !imageStudioAvailable
+  if (visitor && worker('voice') !== 'own') return connectService('voice', startSpeech)
   const d = draft(), original = d.script
   if (!current()) throw Error('请先在 IP 页建立角色，再为它配音。')
   if (d.cuts) throw Error('请先退出分段剪辑，避免新配音与画面时间轴冲突。')
   const spoken = speechInput(original), text = original.trim(), folded = foldSpeech(text)
-  if ([text, folded, spoken].some((s) => severe(s))) throw Error('文案包含高风险内容，请先修改。')
+  if ([text, folded, spoken].some((s) => severe(s))) throw Error('文案包含高风险内容，请先修改' + (worst(text) || '。'))
   const hits = review(text)
-  // The existing review sheet points into the original draft. Do not let a
-  // new match in the width-folded text bypass that review.
-  if (folded !== text && review(folded).some((hit) => !hits.some((old) =>
-    old.start === hit.start && old.title === hit.title && old.word.length === hit.word.length)))
-    throw Error('转为半角后出现新增核对项，请把对应字母、数字或符号改为半角后重新复核。原稿已保留。')
   // Expansion changes positions. If there is a new review item, show it
   // against the actual wording only after the author chooses that wording.
   if (spoken !== folded) {
@@ -5523,7 +5473,7 @@ function startSpeech() {
       pending.splice(i, 1)
     }
   }
-  const proceed = () => voiceSheet(d, original, spoken)
+  const proceed = () => visitor ? start('voice') : voiceSheet(d, original, spoken)
   if (hits.length) return checkSheet(proceed)
   proceed()
 }
@@ -6187,7 +6137,7 @@ function transcriptSheet() {
 on($('speech'), startSpeech)
 on($('dub'), startSpeech)
 on($('transcribe'), transcriptSheet)
-$('speech').hidden = $('dub').hidden = !androidApp && !imageStudioAvailable
+if (!androidApp && !imageStudioAvailable) $('speech').querySelector('span').replaceChildren('AI 配音', el('small', '', '把文案读出来'))
 $('webVoice').hidden = androidApp || imageStudioAvailable
 
 function draw() {
@@ -6273,7 +6223,7 @@ async function published() {
 }
 async function reload() {
   await Promise.all(['app.js', 'app.css', 'render.js', 'speech.js', 'policy.js', 'mediabunny.js', 'index.html',
-    'services.js', 'connect.js', 'own.js', 'talk.js', 'load.js', 'backdrop.js', 'cutout.js', 'cutout-worker.js', 'hear.js', 'hear-worker.js', 'look.js', 'music.js', 'finish.js', 'style.js', 'publish.js']
+    'services.js', 'connect.js', 'own.js', 'talk.js', 'load.js', 'backdrop.js', 'cutout.js', 'cutout-worker.js', 'hear.js', 'hear-worker.js', 'look.js', 'music.js', 'finish.js', 'style.js', 'publish.js', 'judge.js', 'check.js']
     .map((name) => fetch('/artip/' + name, { cache: 'reload' }).catch(() => {})))
   location.reload()
 }
@@ -6382,7 +6332,7 @@ const kit = {
   },
   // What is written on the page 创作, unless a speaking clip has brought it there.
   text: () => get(draft().visual)?.talk ? '' : draft().script.trim().slice(0, 400),
-  withRole, current, get, assets, clipFacts, src, save, add, uid, draft, creation, voiceIssue, writeText, setStage, go, draw, severe, review, renderSnapshot, recordMetadata,
+  withRole, current, get, assets, clipFacts, src, save, add, uid, draft, creation, voiceIssue, writeText, setStage, go, draw, severe, review, worst, check: checked, renderSnapshot, recordMetadata,
   get token() { return token },
   get active() { return active },
   get studio() { return studio },

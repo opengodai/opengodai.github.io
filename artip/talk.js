@@ -2,7 +2,7 @@
 // clothes and with gestures. The owner's Mac does it, or the service that a visitor has
 // connected. Both take the same steps, and each step can be heard or seen before the next:
 // the voice, the first picture, the film. A long text becomes several clips in one film.
-import { cloneVoice, speak, draw, startTalk, prices, services } from './services.js'
+import { cloneVoice, speak, draw, startTalk, prices, services, readyVoices } from './services.js'
 import { yuan } from './own.js'
 
 // What can be chosen. The service reads the Chinese words, the model on the Mac follows English.
@@ -31,7 +31,7 @@ const faces = {
   warm: '神态亲切，眼睛带笑，问候、停顿和结尾有自然的微笑', calm: '神态沉稳专业，眼神坚定，只带一点微笑',
   lively: '神态热情有活力，像在直播间介绍商品，笑容明亮，语气有感染力', serious: '神态认真严肃，不笑，眉头放松',
 }
-const voiceMoods = { warm: '亲切自然，像和朋友聊天', calm: '沉稳清晰，语速适中', lively: '热情有活力，像带货主播', serious: '认真庄重，语速稍慢' }
+export const voiceMoods = { warm: '亲切自然，像和朋友聊天', calm: '沉稳清晰，语速适中', lively: '热情有活力，像带货主播', serious: '认真庄重，语速稍慢' }
 
 // The first line whose words are heard gives the gesture. talk_host.go has the same list in English.
 const gestures = [
@@ -162,24 +162,16 @@ const mac = (kit) => {
 // ---- the service of a visitor
 const REST = .4 // seconds after the last word, in which the mouth closes
 const cloud = (kit, conn) => ({
-  id: conn.service, own: conn.service, most: 55, pieces: 5, can: { own: true, words: true, moods: true, shapes: true, few: true, sharp: true, hair: true, rate: true, goods: true },
+  id: conn.service, own: conn.service, most: 55, pieces: 5, can: { own: true, words: true, moods: true, shapes: true, few: true, sharp: true, hair: true, rate: true, voices: true, goods: true },
   limit: () => 0,
   price: (seconds, wish) => yuan(prices[conn.service].talk[wish.sharp] * seconds),
   busy: '费用计入你自己的' + services[conn.service].name + '账户，按 2026 年 12 月 29 日的标价估算。',
-  // The voice is made once for each video and stays in the account of the visitor.
-  async take(film, signal, tell) {
-    const faces = await bestPictures(kit, film.blob, signal), known = saidBefore()[film.id]
-    if (known?.service === conn.service) return { faces, voice: known.voice }
-    tell('正在从视频里提取声音，约半分钟…')
-    const voice = await cloneVoice(conn, await speech(kit, film.blob, signal), signal)
-    localStorage.setItem('artip-voices', JSON.stringify({ ...saidBefore(), [film.id]: { service: conn.service, voice } }))
-    return { faces, voice }
-  },
+  take: async (film, signal) => ({ faces: await bestPictures(kit, film.blob, signal) }),
   async say(work, list, wish, again, signal, tell) {
-    const out = []
+    const out = [], voice = wish.voice || await filmVoice(kit, conn, kit.get(work.source), signal, tell)
     for (const [i, text] of list.entries()) {
-      tell('正在用提取的声音读新台词' + (list.length > 1 ? '，第 ' + (i + 1) + ' 段，共 ' + list.length + ' 段' : '') + '…')
-      const { sound, url, words } = await speak(conn, { voice: work.voice, text: asSpoken(text, wish.says), mood: voiceMoods[wish.mood], rate: +wish.rate, signal }), length = await soundSeconds(sound)
+      tell((wish.voice ? '正在读新台词' : '正在用提取的声音读新台词') + (list.length > 1 ? '，第 ' + (i + 1) + ' 段，共 ' + list.length + ' 段' : '') + '…')
+      const { sound, url, words } = await speak(conn, { voice, text: asSpoken(text, wish.says), mood: voiceMoods[wish.mood], rate: +wish.rate, signal }), length = await soundSeconds(sound)
       out.push({ text, seconds: length + REST, parts: timedParts(text, words, length, 0), sound, url })
     }
     if (out.some((x) => x.seconds > 15)) throw Error('有一段读出来超过 15 秒，请多用句号把它分开。')
@@ -201,6 +193,15 @@ const cloud = (kit, conn) => ({
     return list
   },
 })
+// The voice of a video is made once and stays in the account of the visitor.
+export async function filmVoice(kit, conn, film, signal, tell) {
+  const known = saidBefore()[film.id]
+  if (known?.service === conn.service) return known.voice
+  tell('正在从视频里提取声音，约半分钟…')
+  const voice = await cloneVoice(conn, await speech(kit, film.blob, signal), signal)
+  localStorage.setItem('artip-voices', JSON.stringify({ ...saidBefore(), [film.id]: { service: conn.service, voice } }))
+  return voice
+}
 function saidBefore() {
   try { return JSON.parse(localStorage.getItem('artip-voices')) || {} } catch { return {} }
 }
@@ -280,7 +281,7 @@ async function bestPictures(kit, film, signal) {
 }
 
 // ---- the sheet
-let work = null, last = { room: 'studio', pose: 'stand', wear: '', look: '', mood: 'warm', hands: '', shape: 'portrait', desk: 'none', size: 'medium', sharp: '720P', hair: '', rate: '1', goods: '', text: '', says: [] }
+let work = null, last = { room: 'studio', pose: 'stand', wear: '', look: '', mood: 'warm', hands: '', shape: 'portrait', desk: 'none', size: 'medium', sharp: '720P', hair: '', rate: '1', voice: '', goods: '', text: '', says: [] }
 export const forget = async () => {
   if (work?.id) await request('remove', { talk_id: work.id }).catch(() => {})
   work = null
@@ -291,7 +292,8 @@ export const suggest = (wish) => {
   Object.assign(last, wish, wish.room === 'own' ? { shown: wish.place, place: '' } : {})
 }
 
-// A row of small pictures or words to tap. For the code it is a field like any other.
+// A row of small pictures or words to tap. For the code it is a field like any other. A tile with
+// null waits for its picture, one with '' has only its name.
 function choice({ el }, name, list, value) {
   const rail = el('div', 'rail'), node = el('div', 'picks', el('b', '', name), rail), tiles = new Map()
   let now
@@ -301,7 +303,7 @@ function choice({ el }, name, list, value) {
   }
   for (const [id, text, picture] of list) {
     const tile = el('button', picture === undefined ? '' : 'look'), image = el('img')
-    tile.append(...(picture === undefined ? [] : [image]), el('span', '', text))
+    tile.append(...(picture === undefined || picture === '' ? [] : [image]), el('span', '', text))
     tile.type = 'button'
     tile.onclick = () => {
       if (now === id) return
@@ -346,7 +348,7 @@ async function face(kit, film) {
 const sample = (id) => '/artip/samples/' + id + '.jpg'
 // Whoever has no film of a person yet can begin with one of these. AI has drawn them, so there is
 // nobody to be asked. The films are too large for the program on the Mac and lie on the public page.
-const people = [['lin', '林小雨']]
+const people = [['lin', '林小雨'], ['chen', '陈志远']]
 export async function borrow(kit, id, name, signal) {
   const res = await fetch('/artip/samples/' + id + '.mp4', { signal }).catch(() => null)
   if (!res?.ok) {
@@ -394,26 +396,26 @@ export function open(kit, conn) {
     return field
   }
   const input = (value, placeholder, maxLength = 200) => Object.assign(el('input'), { maxLength, value: typeof value === 'string' ? value : '', placeholder })
-  const source = choice(kit, '人物', films.map((x) => [x.id, x.name.replace(/\.\w{2,4}$/, ''), null]), last.source || work?.source)
+  const source = choice(kit, '人物', films.map((x) => [x.id, x.name.replace(/^示例人物-|\.\w{2,4}$/g, ''), null]), last.source)
   source.rail.append(button(el('span', '', '＋ 导入视频'), bring, 'look'))
   const line = Object.assign(el('textarea'), { maxLength: by.pieces > 1 ? 400 : 60, rows: 5, value: last.text || kit.text(), placeholder: '例如，大家好，欢迎来到我的小店，今天给大家介绍一款新茶。' })
-  const room = choice(kit, '场景', [...rooms.map(([id, name]) => [id, name, '/artip/rooms/' + id + '.jpg']), ...(can.own ? [['own', '自己的图片', null]] : []), ...(can.words ? [['words', '自己写', null]] : [])], last.room)
+  const room = choice(kit, '场景', [...rooms.map(([id, name]) => [id, name, '/artip/rooms/' + id + '.jpg']), ...(can.own ? [['own', '自己的图片', '']] : []), ...(can.words ? [['words', '自己写', '']] : [])], last.room)
   const place = input(last.place, '例如，海边的咖啡馆，白天，窗外是沙滩')
   const pictures = [...kit.assets('image'), ...kit.backdrops()], shown = pick(pictures.map((x) => [x.id, x.name]).concat(pictures.length ? [] : [['', '角色里还没有图片']]), last.shown)
-  const wear = choice(kit, '衣服', clothes.filter(([id]) => id !== 'own' || can.words).map(([id, name]) => [id, name, id && id !== 'own' ? sample(id) : null]), last.wear), look = input(last.look, '例如，浅灰色西装，白衬衫，戴珍珠耳环')
+  const wear = choice(kit, '衣服', clothes.filter(([id]) => id !== 'own' || can.words).map(([id, name]) => [id, name, id === 'own' ? '' : id ? sample(id) : null]), last.wear), look = input(last.look, '例如，浅灰色西装，白衬衫，戴珍珠耳环')
   const pose = choice(kit, '姿势', [['stand', '站着', sample('stand')], ['sit', '坐着', sample('sit')]], last.pose), mood = choice(kit, '神态', moods, last.mood)
   // What the person shows to the viewers, from a picture of it.
-  const goods = choice(kit, '商品', [['', '不拿东西', null], ...kit.goods().map((x) => [x.id, x.name.replace(/\.\w{2,4}$/, ''), kit.src(x)])], last.goods)
+  const goods = choice(kit, '商品', [['', '不拿东西', ''], ...kit.goods().map((x) => [x.id, x.name.replace(/\.\w{2,4}$/, ''), kit.src(x)])], last.goods)
   goods.rail.append(kit.picker('＋ 商品图片', 'image/*', false, async (file) => {
     last.goods = await kit.keepGoods(file)
     if (key === kit.token) open(kit, conn)
   }))
   const shape = pick([['portrait', '竖屏'], ['landscape', '横屏']], last.shape), hands = pick([['', '跟着台词'], ['few', '少一些']], last.hands)
   const desk = pick([['none', '不放东西'], ['plain', '合上的电脑'], ...(conn ? [] : [['apple', '合上的 MacBook Pro']])], last.desk), size = pick([['medium', '标准'], ['close', '近一些']], last.size), sharp = pick([['720P', '720P'], ['1080P', '1080P']], last.sharp)
-  const hair = pick(hairs.map(([id, name]) => [id, name]), last.hair), rate = pick([['1', '正常'], ['0.9', '慢一些'], ['1.12', '快一些']], last.rate)
+  const hair = pick(hairs.map(([id, name]) => [id, name]), last.hair), voice = pick([['', '视频里的声音'], ...readyVoices], last.voice), rate = pick([['1', '正常'], ['0.9', '慢一些'], ['1.12', '快一些']], last.rate)
   const grant = kit.consent('画面和声音里是我本人，或者我已告诉对方要用 AI 生成新的说话视频，并得到对方对此的单独同意。', kit.likeness(owner)), granted = grant.node.hidden
   const count = el('p', 'meta'), status = el('p', 'tip'), result = el('div'), invented = () => !!films.find((x) => x.id === source.value)?.example
-  const fields = [source, line, room, place, shown, wear, look, pose, mood, goods, shape, hands, desk, size, sharp, hair, rate, grant.box]
+  const fields = [source, line, room, place, shown, wear, look, pose, mood, goods, shape, hands, desk, size, sharp, hair, voice, rate, grant.box]
   status.setAttribute('role', 'status')
   let urls = []
   const clear = () => {
@@ -426,10 +428,10 @@ export function open(kit, conn) {
   const atDesk = pair(label('桌上', desk), label('取景', size)) // only for somebody who sits
   const wished = () => ({
     room: room.value, pose: pose.value, wear: wear.value, look: wear.value === 'own' ? look.value.trim() : '', mood: mood.value, hands: hands.value, shape: can.shapes ? shape.value : 'portrait', desk: pose.value === 'sit' ? desk.value : 'none',
-    size: pose.value === 'sit' ? size.value : 'medium', sharp: sharp.value, hair: can.hair ? hair.value : '', rate: can.rate ? rate.value : '1', goods: can.goods ? goods.value : '', place: room.value === 'words' ? place.value.trim() : room.value === 'own' ? shown.value : '',
+    size: pose.value === 'sit' ? size.value : 'medium', sharp: sharp.value, hair: can.hair ? hair.value : '', rate: can.rate ? rate.value : '1', voice: can.voices ? voice.value : '', goods: can.goods ? goods.value : '', place: room.value === 'words' ? place.value.trim() : room.value === 'own' ? shown.value : '',
   })
-  // What the first picture depends on. Gestures, speed and sharpness are only for the film.
-  const drawn = ({ hands, sharp, rate, ...rest }) => JSON.stringify(rest)
+  // What the first picture depends on. Gestures, voice and sharpness are only for the film.
+  const drawn = ({ hands, sharp, rate, voice, ...rest }) => JSON.stringify(rest)
   const changed = () => {
     atDesk.hidden = pose.value !== 'sit'
     placeLabel.hidden = room.value !== 'words'
@@ -450,7 +452,8 @@ export function open(kit, conn) {
   const dress = () => face(kit, films.find((x) => x.id === source.value)).then((url) => wear.picture('', url)).catch(() => {})
   const ready = () => {
     const text = line.value.trim(), film = kit.get(source.value), wish = wished()
-    if (!text || kit.severe(text)) throw Error('请填写安全的台词。')
+    if (!text) throw Error('请填写台词。')
+    if (kit.severe(text)) throw Error('台词包含高风险内容，请先修改' + kit.worst(text))
     if (wish.room === 'words' && (!wish.place || kit.severe(wish.place))) throw Error('请写出想要的地方。')
     if (wish.room === 'own' && !wish.place) throw Error('请先在 IP 页导入一张没有人的场景图片。')
     if (wish.wear === 'own' && (!wish.look || kit.severe(wish.look))) throw Error('请写出想穿的衣服。')
@@ -470,8 +473,10 @@ export function open(kit, conn) {
     body.querySelector('.error')?.remove()
     clear()
     try {
+      tell('正在检查台词…')
+      const advice = await kit.check(text, signal)
       if (work?.source !== film.id) work = { by: by.id, source: film.id, ...await by.take(film, signal, tell) }
-      const spoken = JSON.stringify([text, last.says, conn ? [wish.mood, wish.rate] : ''])
+      const spoken = JSON.stringify([text, last.says, conn ? [wish.mood, wish.rate, wish.voice] : ''])
       if (again === 'voice' || work.spoken !== spoken) {
         delete work.spoken
         work.said = await by.say(work, list, { ...wish, says: last.says }, again === 'voice', signal, tell)
@@ -491,7 +496,7 @@ export function open(kit, conn) {
       result.replaceChildren(el('h3', '', '声音'), ...work.said.flatMap((x) => [kit.media('voice', link(x.sound)), el('small', '', x.heard ? '识别出的内容：' + x.heard : x.text)]), misread(),
         el('h3', '', '画面'), image, el('p', 'tip', '这是视频的第一帧。' + (conn ? '人物是照着视频里的人重新画的，请看一下像不像、衣服和手有没有画好。' : '脸和头发来自视频，身体和衣服' + (wish.wear ? '重新画过' : '照着视频重新画过') + '，请看一下是否合适。') +
           '口型、表情和手势会按上面的声音生成，' + by.price(seconds, wish) + '，' + by.busy),
-        ...(work.note ? [el('p', 'riskNote', work.note)] : []),
+        ...[work.note, advice].filter(Boolean).map((x) => el('p', 'riskNote', x)),
         button('生成视频（' + by.price(seconds, wish) + '）', film_, 'primary'), pair(button('重新配音', prepare('voice')), button('换一张画面', prepare('picture'))))
       result.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
     } catch (err) {
@@ -540,7 +545,7 @@ export function open(kit, conn) {
   }
   // One sentence about the subject becomes a script of the wanted length.
   function helper() {
-    const about = input('', '例如，介绍我家的手冲咖啡，请大家周末来坐坐', 300), long = pick([['15', '15 秒'], ['30', '30 秒'], ['50', '50 秒']], by.pieces > 1 ? '30' : '15'), notes = el('div'), yes = kit.writer.consent()
+    const about = input(last.about, '例如，介绍我家的手冲咖啡，请大家周末来坐坐', 300), long = pick([['15', '15 秒'], ['30', '30 秒'], ['50', '50 秒']], by.pieces > 1 ? '30' : '15'), notes = el('div'), yes = kit.writer.consent()
     const go = button('写一稿', async () => {
       if (!about.value.trim() || kit.severe(about.value)) throw Error('请写一句想讲什么。')
       const before = line.value
@@ -563,6 +568,7 @@ export function open(kit, conn) {
     }, 'accent')
     const panel = el('div', 'panel', label('讲什么', about), ...(by.pieces > 1 ? [label('多长', long)] : []), ...(yes ? [yes.node] : []), go, notes)
     panel.hidden = true
+    about.oninput = () => { last.about = about.value }
     return [button('帮我写', () => {
       if (!kit.writer.name) return kit.writer.connect(() => open(kit, conn))
       panel.hidden = !panel.hidden
@@ -570,13 +576,15 @@ export function open(kit, conn) {
     }, 'accent'), panel]
   }
   const make = button('提取形象和声音', prepare(''), 'primary'), [write, panel] = helper()
-  const more = el('details', 'more', el('summary', '', '更多选择'), ...[...(can.shapes ? [label('画幅', shape)] : []), ...(can.few ? [label('手势', hands)] : []), ...(can.rate ? [label('语速', rate)] : []), ...(can.hair ? [label('发型', hair)] : []), ...(can.sharp ? [label('清晰度', sharp)] : [])], atDesk)
+  const more = el('details', 'more', el('summary', '', '更多选择'), ...[...(can.shapes ? [label('画幅', shape)] : []), ...(can.few ? [label('手势', hands)] : []), ...(can.voices ? [label('声音', voice)] : []), ...(can.rate ? [label('语速', rate)] : []), ...(can.hair ? [label('发型', hair)] : []), ...(can.sharp ? [label('清晰度', sharp)] : [])], atDesk)
   const key = show('AI 口播', el('p', 'meta', '提取视频里的形象和声音，换场景和衣服，说新台词。' + (conn ? '录音片段、画面和台词会发给' + services[conn.service].name + '。' : '视频只交给你自己的工作室，一天后自动清除。')),
     source, el('div', 'line', el('b', '', '台词'), write), panel, line, count,
     el('div', 'line', el('b', '', '样子'), button('照着一条视频的风格', async () => (await import('/artip/style.js')).open(kit, 'talk'), 'accent')),
     room, placeLabel, shownLabel, wear, lookLabel, pose, ...(can.moods ? [mood] : []), ...(can.goods ? [goods] : []), more,
     grant.node, el('div', 'do', status, make), result, el('p', 'meta', conn ? services[conn.service].name : 'LTX-2.5 · Built with Fish Audio'), el('p', 'meta', '示例图由 AI 生成，人物是虚构的。'))
   line.setAttribute('aria-label', '台词')
+  // What is chosen stands in sight when the style of a film has filled it in.
+  for (const { rail } of [source, room, wear]) rail.scrollLeft = rail.querySelector('[aria-pressed=true]')?.offsetLeft - rail.offsetLeft
   changed()
   dress()
   for (const film of films) face(kit, film).then((url) => source.picture(film.id, url)).catch(() => {})

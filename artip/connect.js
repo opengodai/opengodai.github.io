@@ -6,7 +6,7 @@ import { services, check, voices, dropVoice } from './services.js'
 const place = 'artip-service'
 const facts = {
   bailian: {
-    does: 'AI 口播、写文案、生成和修改图片、生成视频、分析视频风格',
+    does: 'AI 口播、配音、写文案、生成和修改图片、生成视频、分析视频风格',
     cost: '写文案、图片、配音有新用户免费额度。视频没有免费额度，约 0.6 元一秒，一条 10 秒的口播约 6 元。',
     need: '需要阿里云账号，并完成实名认证。',
     steps: [
@@ -16,7 +16,7 @@ const facts = {
     ],
   },
   agnes: {
-    does: '写文案、生成和修改图片、生成视频、分析视频风格。不能做 AI 口播',
+    does: '写文案、生成和修改图片、生成视频、分析视频风格。不能做 AI 口播和配音',
     cost: '现在免费。视频的免费队列经常是满的。免费服务的内容可能用于改进它的产品和模型。',
     need: '需要邮箱注册，国内站要实名认证。',
     steps: [
@@ -65,7 +65,7 @@ export function open(kit, { now, need = '', then, changed }) {
   function choose() {
     show('连接 AI 服务',
       el('p', 'tip', (need ? need + '要用到 AI 服务。' : '') + '用你自己的账号连接，费用由服务商直接收取，ArtIP 不经手，也不加价。'),
-      ...Object.entries(facts).filter(([id]) => need !== 'AI 口播' || services[id].does.includes('talk')).map(([id, x]) => {
+      ...Object.entries(facts).filter(([id]) => !['AI 口播', 'AI 配音'].includes(need) || services[id].does.includes('talk')).map(([id, x]) => {
         const row = button(el('span', '', services[id].name, el('small', '', '可以做：' + x.does + '。' + x.cost)), () => enter(id), 'quick')
         row.append(kit.icon('next'))
         return row

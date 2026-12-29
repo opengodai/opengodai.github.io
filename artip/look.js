@@ -129,7 +129,8 @@ function atoms(text, wide, size) {
 function behind(before, x, next, quotes) {
   if (x.stop || !next) return x.listed ? 1.4 : x.stop === 1 ? .1 : 0
   const end = x.leans ? 3.3 : x.of ? .8 : x.lone && !next.starts && !next.leans ? 1.5 : 0
-  const begin = next.starts ? -.6 : (next.lone ? 1.5 : 0) + (before?.of ? .9 : 0) + (/^\d/.test(next.shown) ? .6 : 0)
+  const listing = before?.listed && /^[和与及或]$/.test(next.shown) // the last of 香蕉、榴莲和荔枝
+  const begin = listing ? 1.5 : next.starts ? -.6 : (next.lone ? 1.5 : 0) + (before?.of ? .9 : 0) + (/^\d/.test(next.shown) ? 1.2 : 0)
   const inside = quotes.some(([a, b]) => next.from > a && next.from < b) ? 6 : /[!-~]$/.test(x.shown) && /^[!-~]/.test(next.shown) ? 1 : 0
   return 1.7 + end + begin + inside
 }
@@ -158,9 +159,10 @@ const span = (list, i, j) => {
 const count = (list, i, j) => list.slice(i, j).reduce((n, x) => n + Array.from(x.shown.replace(silent, '')).length, 0)
 
 // Cuts a text into pages of one or two lines. Every page costs something, and so do a second line
-// (more beside a title), a break inside a clause, a stop inside a page and a short line. The
-// cheapest way is taken, so that a page is a clause where that fits and no character is alone.
-export function pages(text, wide, size, most, second = 1.5) {
+// (more beside a title), a break inside a clause, a stop inside a page and a short line. A line that
+// is wider than what fits is drawn smaller, which costs as well. The cheapest way is taken, so
+// that a page is a clause where that fits and no character is alone.
+export function pages(text, wide, size, most, second = 1.5, fits = most) {
   const list = fitting(atoms(text, wide, size), most, wide), n = list.length
   const best = [0], from = [0], cut = [0]
   for (let j = 1; j <= n; j++) {
@@ -168,14 +170,15 @@ export function pages(text, wide, size, most, second = 1.5) {
     for (let i = j - 1; i >= 0 && span(list, i, j) <= 2 * most + size; i--) {
       // A page that begins or ends inside a clause holds nothing but that clause.
       const torn = (i > 0 && !list[i - 1].stop) || (j < n && !list[j - 1].stop), letters = count(list, i, j), whole = span(list, i, j)
+      const shrunk = (n) => Math.max(0, n / fits - 1) * 5
       const stops = (a, b, hard) => list.slice(a, b - 1).reduce((sum, x) => sum + (x.stop === 2 ? 5 : x.stop ? (x.listed ? [.15, .5] : [.4, 4])[+hard] : 0), 0)
       let line = i, cost = 1 + (j < n ? list[j - 1].after : 0) + (letters < 2 && n > 1 ? 9 : letters < 3 ? 1.2 : 0) + (torn ? Math.max(0, 5 - letters) * .6 + (whole / most) ** 2 * .5 : 0)
-      if (whole <= most) cost += stops(i, j, torn)
+      if (whole <= most) cost += stops(i, j, torn) + shrunk(whole)
       else {
         let two = Infinity
         for (let k = i + 1; k < j; k++) {
           const a = span(list, i, k), b = span(list, k, j), short = Math.min(count(list, i, k), count(list, k, j)), { stop, after } = list[k - 1]
-          const price = a > most || b > most ? Infinity : second + after * .6 + (stop === 2 ? 5 : 0) + stops(i, k, torn || !stop) + stops(k, j, torn || !stop) + Math.abs(a - b) / most * .8 + (short < 2 ? 50 : short < 3 ? .8 : 0)
+          const price = a > most || b > most ? Infinity : second + after * .6 + (stop === 2 ? 5 : 0) + stops(i, k, torn || !stop) + stops(k, j, torn || !stop) + Math.abs(a - b) / most * .8 + shrunk(Math.max(a, b)) + (short < 2 ? 50 : short < 3 ? .8 : 0)
           if (price < two) [two, line] = [price, k]
         }
         cost += two
@@ -274,10 +277,26 @@ const font = (style, size) => (style.weight || 400) + ' ' + size + 'px ' + (styl
 // The box that a line of Chinese characters fills, seen from its base line.
 const up = .86, down = .12
 // Full-width quotation marks and the like carry half a blank, which is left out at the edges of
-// a line and of a colour. Returns the width without it and how far the text moves to the left.
+// a line and of a colour. How much it is depends on the font and is seen on the drawn sign, because
+// Safari only tells the full width. Returns shares of the letters' size.
+const blanks = new Map()
+function blank(font, sign) {
+  const shown = font.replace(/[\d.]+px/, '80px'), key = shown + sign
+  if (!blanks.has(key)) {
+    const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true })
+    canvas.width = canvas.height = 100
+    ctx.font = shown
+    ctx.fillText(sign, 10, 80)
+    const { data } = ctx.getImageData(0, 0, 100, 100), inked = Array.from({ length: 100 }, (_, x) => x).filter((x) => Array.from({ length: 100 }, (_, y) => data[(y * 100 + x) * 4 + 3]).some((ink) => ink > 40))
+    blanks.set(key, inked.length ? [(inked[0] - 10) / 80, (10 + ctx.measureText(sign).width - inked.at(-1) - 1) / 80] : [0, 0])
+  }
+  return blanks.get(key)
+}
+// The width without such a blank and how far the text moves to the left.
 function measure(ctx, text, size) {
-  const m = ctx.measureText(text), left = /^[“‘「『（《]/u.test(text) ? Math.max(0, -m.actualBoundingBoxLeft - size * .06) : 0
-  return { left, width: m.width - left - (/[！？”’」』）》]$/u.test(text) ? Math.max(0, m.width - m.actualBoundingBoxRight - size * .06) : 0) }
+  const { width } = ctx.measureText(text), [first] = text, last = text.at(-1)
+  const left = /[“‘「『（《]/u.test(first) ? Math.max(0, blank(ctx.font, first)[0] - .06) * size : 0
+  return { left, width: width - left - (/[！？”’」』）》]/u.test(last) ? Math.max(0, blank(ctx.font, last)[1] - .06) * size : 0) }
 }
 const ruler = (ctx, style, size) => (text) => {
   ctx.font = font(style, size)
@@ -356,9 +375,9 @@ function pen(ctx, style, size, k, x, width, y) {
   ctx.fill()
 }
 // Some lines as a picture of their own, so that a film draws them once and not for every frame.
-// Lines that are a little too wide are drawn smaller. side is where shorter lines stand.
-function sheet(lines, style, size, k, { lit, side, room = Infinity } = {}) {
-  const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d'), widest = Math.max(...lines.map((x) => x.width)), fit = Math.min(1, room / widest)
+// fit makes everything smaller. side is where shorter lines stand.
+function sheet(lines, style, size, k, { lit, side, fit = 1 } = {}) {
+  const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d'), widest = Math.max(...lines.map((x) => x.width))
   const out = Math.ceil(reach(style, k)), high = lineHeight(style, size, k), left = (i) => out + (widest - lines[i].width) * ({ left: 0, right: 1 }[side] ?? .5)
   canvas.width = Math.ceil((widest + 2 * out) * fit)
   canvas.height = Math.ceil((high * lines.length + 2 * out) * fit)
@@ -432,8 +451,10 @@ export function drawCovered(ctx) {
 // pixels are RGBA. Returns shares of the width and the height, from the hair down to chin and collar.
 export function headIn(pixels, width, height) {
   const n = width * height, short = Math.min(width, height), skin = new Uint8Array(n), dark = new Uint8Array(n), light = (i) => pixels[i * 4] + pixels[i * 4 + 1] + pixels[i * 4 + 2]
+  // A dark picture is looked at as if it had been lit well.
+  const gain = Math.min(2.5, Math.max(1, 600 / (Float32Array.from({ length: n }, (_, i) => light(i)).sort()[Math.floor(n * .95)] || 1)))
   for (let i = 0; i < n; i++) {
-    const r = pixels[i * 4], g = pixels[i * 4 + 1], b = pixels[i * 4 + 2], blue = 128 - .1687 * r - .3313 * g + .5 * b, red = 128 + .5 * r - .4187 * g - .0813 * b
+    const r = pixels[i * 4] * gain, g = pixels[i * 4 + 1] * gain, b = pixels[i * 4 + 2] * gain, blue = 128 - .1687 * r - .3313 * g + .5 * b, red = 128 + .5 * r - .4187 * g - .0813 * b
     dark[i] = .3 * r + .59 * g + .11 * b < 72 ? 1 : 0
     skin[i] = r > 50 && r > g && g > b * .9 && red > 135 && red < 176 && blue > 78 && blue < 124 && red - blue > 14 ? 1 : 0
   }
@@ -449,7 +470,7 @@ export function headIn(pixels, width, height) {
         const i = todo.pop(), x = i % width, y = (i - x) / width - from
         left[y] = Math.min(left[y] ?? x, x)
         right[y] = Math.max(right[y] ?? x, x)
-        for (const j of [x && i - 1, x < width - 1 && i + 1, i - width, i + width]) if (j > 0 && j < n && free[j] && Math.abs(light(i) - light(j)) < edge) {
+        for (const j of [x && i - 1, x < width - 1 && i + 1, i - width, i + width]) if (j > 0 && j < n && free[j] && Math.abs(light(i) - light(j)) * gain < edge) {
           free[j] = 0
           todo.push(j)
         }
@@ -484,15 +505,50 @@ export function headIn(pixels, width, height) {
     return { worth: wide * chin * (1.2 - Math.abs(middle - .5)), left: a / width, right: (b + 1) / width, top: crown / height, chin: (from + chin) / height, neck: (from + left.length) / height }
   }
 }
-// The same for what is on the canvas, in the part that the picture fills.
-function headOn(ctx, { x, y, width, height }) {
-  const small = document.createElement('canvas'), k = 90 / Math.min(width, height), look = small.getContext('2d', { willReadFrequently: true })
-  small.width = Math.round(width * k)
-  small.height = Math.round(height * k)
+// A part of a canvas in small, as the finder wants it.
+function small(canvas, x = 0, y = 0, width = canvas.width, height = canvas.height) {
+  const copy = document.createElement('canvas'), k = 90 / Math.min(width, height), look = copy.getContext('2d', { willReadFrequently: true })
+  copy.width = Math.round(width * k)
+  copy.height = Math.round(height * k)
   look.imageSmoothingQuality = 'high'
-  look.drawImage(ctx.canvas, x, y, width, height, 0, 0, small.width, small.height)
-  const head = headIn(look.getImageData(0, 0, small.width, small.height).data, small.width, small.height)
-  return head && { left: x + head.left * width, right: x + head.right * width, top: y + head.top * height, chin: y + head.chin * height, neck: y + head.neck * height }
+  look.drawImage(canvas, x, y, width, height, 0, 0, copy.width, copy.height)
+  return { data: look.getImageData(0, 0, copy.width, copy.height).data, width: copy.width, height: copy.height }
+}
+// A title stands still while the head moves. So the clip is looked at in eight moments of the time
+// in which the title is shown. They are kept for the next change of the title and for the export.
+const seen = new WeakMap()
+async function moments({ source, cuts, seconds, titleTime }) {
+  if (source?.kind !== 'video') return []
+  const parts = cuts ? cuts.map((c) => [c.start / 30, (c.end - c.start) / 30]) : [[0, seconds]], last = titleTime === 'start' ? Math.min(3, seconds) : seconds, key = JSON.stringify([parts, last])
+  if (seen.get(source.blob)?.key === key) return seen.get(source.blob).list
+  const { Input, BlobSource, ALL_FORMATS, CanvasSink } = await import('./mediabunny.js'), input = new Input({ source: new BlobSource(source.blob), formats: ALL_FORMATS }), list = []
+  const inClip = (t) => {
+    for (const [from, length] of parts) {
+      if (t < length) return from + t
+      t -= length
+    }
+  }
+  try {
+    const track = await input.getPrimaryVideoTrack(), from = await track.getFirstTimestamp()
+    for await (const picture of new CanvasSink(track, { poolSize: 1 }).canvasesAtTimestamps(Array.from({ length: 8 }, (_, i) => from + inClip((i + .5) / 8 * last)))) if (picture) list.push(small(picture.canvas))
+  } catch { /* the first picture has to do */ } finally { input.dispose() }
+  seen.set(source.blob, { key, list })
+  return list
+}
+// Whether there is nothing but a wall or a sky between two heights, given as shares. Every small
+// piece of it has to be even, which a face, hair or a shelf is not.
+function calm({ data, width, height }, from, to) {
+  const light = (x, y) => [.3, .59, .11].reduce((sum, part, c) => sum + part * data[(y * width + x) * 4 + c], 0), side = 6
+  const top = Math.max(0, Math.floor(from * height)), end = Math.min(height - 1, Math.ceil(to * height)), left = Math.round(width * .1), right = Math.round(width * .9)
+  let all = 0
+  for (let y = top; y < end; y++) for (let x = left; x < right; x++) all += light(x, y)
+  const most = all / (end - top) / (right - left) * .25 * side * side
+  for (let y = top; y + side <= end; y += 3) for (let x = left; x + side <= right; x += 3) {
+    let rough = 0
+    for (let j = y; j < y + side; j++) for (let i = x; i < x + side; i++) rough += Math.abs(light(i, j) - light(i + 1, j)) + Math.abs(light(i, j) - light(i, j + 1))
+    if (rough > most) return false
+  }
+  return true
 }
 // The lower edge of the subtitles. auto keeps them where no platform puts its signs. The other
 // places are those of earlier versions: a share of the height for the last base line.
@@ -505,23 +561,31 @@ function seat(place, { width, height }, size, high) {
 // Where a title may stand, best room first: in the empty band above a picture that does not fill
 // a tall film, above the head, below the chin, or beside the head in a wide film. Never over the
 // AI mark in the upper left corner, the subtitles or what a platform covers.
-function rooms(ctx, picture, words) {
+function rooms(ctx, picture, words, others) {
   const { width, height } = ctx.canvas, k = unit(ctx), hidden = covered(width, height), gap = 30 * k, mark = 150 * k
   const scale = Math.min(width / picture.width, height / picture.height), part = { width: picture.width * scale, height: picture.height * scale }
   Object.assign(part, { x: (width - part.width) / 2, y: (height - part.height) / 2 })
-  const head = headOn(ctx, part)
+  // All that the head reaches while the title is there. A clip that is shown in another shape,
+  // with another background for instance, only counts as it is on the film.
+  const views = [small(ctx.canvas, part.x, part.y, part.width, part.height), ...others.filter((x) => Math.abs(x.width / x.height * picture.height / picture.width - 1) < .03)]
+  const heads = views.map((x) => headIn(x.data, x.width, x.height)).filter(Boolean), reach = (most, side) => most(...heads.map((x) => side(x)))
+  const across = (share) => part.x + share * part.width, down = (share) => part.y + share * part.height
+  const head = heads.length && { left: across(reach(Math.min, (x) => x.left)), right: across(reach(Math.max, (x) => x.right)), top: down(reach(Math.min, (x) => x.top)),
+    chin: down(reach(Math.max, (x) => x.chin)), neck: reach(Math.max, (x) => Math.min(down(x.neck), down(x.chin) + 230 * k)) }
   if (width > height) {
-    const left = width * .035, end = width - Math.max(hidden.right, left), band = part.x - gap - left, a = band > 300 * k ? band : Math.min(head?.left ?? width * .36, width * .5) - gap - left, b = end - (head?.right ?? end) - gap, y = mark + gap, high = 300 * k
+    const left = width * .035, end = width - Math.max(hidden.right, left), band = part.x - gap - left, a = band > 300 * k ? band : Math.min(head ? head.left : width * .36, width * .5) - gap - left, b = end - (head ? head.right : end) - gap, y = mark + gap, high = 300 * k
     return [a >= b ? { x: left, y, width: a, height: high, side: 'left' } : { x: end - b, y, width: b, height: high, side: 'right' }]
   }
   const middle = { x: hidden.right, width: width - 2 * hidden.right }, top = Math.max(hidden.top, mark) + 10 * k
   if (part.y - gap - top > 110 * k) return [{ ...middle, y: top, height: part.y - gap - top, at: 1 }]
   // Without a head that is known: below where even the face of a selfie ends.
-  const chin = head ? head.chin + 40 * k : height * .56, collar = head ? Math.min(head.neck, head.chin + 230 * k) + gap : chin, last = height - hidden.bottom, above = Math.min(words.top - gap, last)
+  const chin = head ? head.chin + 40 * k : height * .56, collar = head ? head.neck + gap : chin, last = height - hidden.bottom, above = Math.min(words.top - gap, last)
   const free = [[chin, above], [Math.max(chin, words.bottom + gap), last]].filter(([a, b]) => b - a > 90 * k)
   // A face that fills the film leaves a narrow strip, which is still better than no title.
-  const list = (free.length ? free : [[above - 90 * k, above]]).map(([a, b]) => ({ ...middle, y: a, height: b - a, from: collar })), hair = Math.min(head?.top ?? 0, words.top) - 2 * gap
-  return hair - top > 110 * k ? [{ ...middle, y: top, height: hair - top, at: .5 }, ...list] : list
+  const list = (free.length ? free : [[above - 90 * k, above]]).map(([a, b]) => ({ ...middle, y: a, height: b - a, from: collar }))
+  // Above the head only where a head is known in most moments and nothing else is there in any.
+  const hair = head ? Math.min(head.top, words.top) - 2 * gap : 0, share = (y) => (y - part.y) / part.height
+  return hair - top > 110 * k && heads.length > views.length * .6 && views.every((x) => calm(x, share(top), share(hair))) ? [{ ...middle, y: top, height: hair - top, at: .5 }, ...list] : list
 }
 function subtitles(ctx, { text: style, enter }, { place, script, cuts, visual, seconds, sound, title }) {
   const { width, height } = ctx.canvas, k = unit(ctx), size = style.size * k * (width > height ? .9 : 1), wide = ruler(ctx, style, size)
@@ -529,20 +593,22 @@ function subtitles(ctx, { text: style, enter }, { place, script, cuts, visual, s
   ctx.save()
   const shown = spans(script, seconds, cuts, visual).flatMap((x) => {
     const marked = accents(x.text)
-    // Letters may get a tenth smaller for a whole clause. More than seventeen are too many for a glance.
-    return timed(pages(x.text, wide, size, Math.min(room * 1.12, size * 17), title ? 6 : undefined), x, said).map((page) => ({ ...page, lines: page.lines.map((l) => runs(l, marked, wide, style.pen ? size * .2 : 0)) }))
+    // Letters may get a sixth smaller for a whole clause. More than seventeen are too many for a glance.
+    const most = Math.min(room * 1.2, size * 17)
+    return timed(pages(x.text, wide, size, most, title ? 6 : 1.5, Math.min(room, most)), x, said).map((page) => ({ ...page, lines: page.lines.map((l) => runs(l, marked, wide, style.pen ? size * .2 : 0)) }))
   })
   ctx.restore()
   if (shown.length > Math.max(3, seconds * 3)) throw Error('文案过长，请增加时长或精简字幕。')
   let now, drawn
-  const high = lineHeight(style, size, k), bottom = seat(place, ctx.canvas, size, high)
+  // The longest line decides how large the letters are, so that they are the same on every page.
+  const fit = Math.min(1, room / Math.max(1, ...shown.flatMap((x) => x.lines.map((l) => l.width)))), high = lineHeight(style, size, k) * fit, bottom = seat(place, ctx.canvas, size * fit, high)
   return { top: bottom - high * Math.max(1, ...shown.map((x) => x.lines.length)), bottom, draw(t, still) {
     const page = shown.findLast((x) => t >= x.from) || shown[0]
     if (!page) return
     if (page !== now) {
       now = page
-      drawn = sheet(page.lines, style, size, k, { room })
-      if (style.lit) drawn.lit = sheet(page.lines, style, size, k, { room, lit: true })
+      drawn = sheet(page.lines, style, size, k, { fit })
+      if (style.lit) drawn.lit = sheet(page.lines, style, size, k, { fit, lit: true })
     }
     // Nothing moves in at the very beginning, because the first picture is the cover of the film.
     const e = still || page === shown[0] ? 1 : Math.min(1, (t - page.from) / .18), move = e < 1 ? steps[enter](ease(e)) : undefined
@@ -572,9 +638,9 @@ function headline(ctx, style, text, room) {
 }
 
 // Those two lines, drawn once for all frames.
-function poster(ctx, style, text, picture, words) {
+function poster(ctx, style, text, picture, words, others) {
   ctx.save() // measuring changes the font
-  const k = unit(ctx), options = rooms(ctx, picture, words).map((x) => ({ room: x, ...headline(ctx, style, text, x) }))
+  const k = unit(ctx), options = rooms(ctx, picture, words, others).map((x) => ({ room: x, ...headline(ctx, style, text, x) }))
   ctx.restore()
   const best = options.find((x) => x.size > 60 * k) || options.sort((a, b) => b.size - a.size)[0]
   if (!best.size) return () => {}
@@ -590,10 +656,11 @@ export async function dress(ctx, film) {
   await Promise.all([look?.text.font, head?.font].map(loadFont))
   const { height } = ctx.canvas, old = height * (seats[film.place] || .745) // where render.js puts the plain styles
   const words = look ? subtitles(ctx, look, film) : film.font === 'off' ? { top: height, bottom: height } : { top: old - 140, bottom: old + 30 }
+  const others = head ? await moments(film) : []
   let banner
   return (t, picture, still) => {
     if (head && (t < 3 || film.titleTime !== 'start')) {
-      banner ??= poster(ctx, head, film.title.trim(), picture, words)
+      banner ??= poster(ctx, head, film.title.trim(), picture, words, others)
       ctx.save()
       if (film.titleTime === 'start' && !still) ctx.globalAlpha = Math.min(1, (3 - t) / .3)
       banner()
@@ -631,9 +698,9 @@ export async function sample(canvas, id, text, film) {
   }
   if (!style) return
   await loadFont(style.font)
-  const wide = ruler(ctx, style, style.size), [page] = pages(text, wide, style.size, style.size * 8.6), [first] = page?.lines || []
+  const wide = ruler(ctx, style, style.size), [page] = pages(text, wide, style.size, style.size * 5.6), [first] = page?.lines || []
   if (!first) return
-  const drawn = sheet([runs(first, accents(text), wide, style.pen ? style.size * .2 : 0)], style, style.size, 1, { room: width * .86 - 2 * (style.plate?.x || 0) })
-  if (style.lit) drawn.lit = sheet([runs(first, [], wide)], style, style.size, 1, { room: width * .86, lit: true })
+  const line = runs(first, accents(text), wide, style.pen ? style.size * .2 : 0), fit = Math.min(1, (width * .86 - 2 * (style.plate?.x || 0)) / line.width), drawn = sheet([line], style, style.size, 1, { fit })
+  if (style.lit) drawn.lit = sheet([line], style, style.size, 1, { fit, lit: true })
   lay(ctx, drawn, width / 2, height / 2 + drawn.high / 2, undefined, .5)
 }

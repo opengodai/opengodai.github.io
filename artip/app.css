@@ -543,6 +543,20 @@ textarea {
   border-width: 2px;
   font-size: 13px;
 }
+/* What brings a picture stands in the row like the pictures. */
+#sheetBody .rail > label {
+  flex: none;
+  align-content: center;
+  width: 92px;
+  margin: 0;
+  padding: 4px;
+  border: 2px dashed #cfc6ee;
+  border-radius: 16px;
+  background: none;
+  color: var(--violet);
+  font-size: 13px;
+  text-align: center;
+}
 .look img {
   margin: 0;
   width: 80px;
@@ -1795,6 +1809,12 @@ html {
   grid-template-columns: 1fr 1fr;
   gap: 0 12px;
   align-items: center;
+}
+#shown.wide + div > label:first-child {
+  grid-row: span 2;
+}
+#shown.wide + div .accent {
+  justify-self: start;
 }
 .shown .consent {
   padding: 4px 0;

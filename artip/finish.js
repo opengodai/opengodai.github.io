@@ -29,14 +29,17 @@ function begin(tools) {
     else kit.toast('请先在第一步填写文案')
   }
   $('musicAdd').append(kit.picker('+ 导入音乐', 'audio/*,.mp3,.m4a,.wav,.aac', false, (file) => kit.withRole(() => bring(file))))
-  for (const id of ['music', 'loudness']) $(id).addEventListener('input', () => { stop?.(); trial() })
+  $('music').addEventListener('input', summary)
+  $('loudness').addEventListener('input', () => { stop?.(); trial() })
 }
 // Changes a setting as if somebody had typed it.
 function put(id, value) {
   $(id).value = value
   $(id).dispatchEvent(new Event('input'))
-  if (id === 'font') refresh()
+  if (id === 'font') kit.draft().script.trim() ? refresh() : summary()
 }
+// The summary before the export names the music, and without a text what the film consists of.
+const summary = () => kit.setStage(3, false)
 export function firstSentence(text) {
   const [line = ''] = /[^。！？!?；;\n]+[！？!?]?/u.exec(text.trim()) || [], letters = Array.from(line.trim())
   if (letters.length <= 24) return letters.join('')
@@ -52,16 +55,21 @@ async function refresh() {
     tile.hidden = tile.dataset.look !== d.font && !!$('font').querySelector('option[value="' + tile.dataset.look + '"][data-old]')
     tile.setAttribute('aria-pressed', tile.dataset.look === d.font)
   }
-  let note = ''
+  let note = advice(d.title)
   try {
     if (visual) {
       const { opening, preview } = await import('/artip/render.js'), key = [visual.id, d.orientation, d.backdrop, ...(d.backdrop ? [d.seconds, JSON.stringify(d.cuts)] : [d.cuts?.[0]?.start])].join()
+      // Several changes may wait for the same first picture. It is made once.
       if (first?.key !== key) {
-        const scene = d.backdrop && await behind(d, now)
-        first = { key, ...await opening(visual, { ...d, scene }).finally(() => scene?.close()) }
+        const mine = first = { key }, make = async () => {
+          const scene = d.backdrop && await behind(d, now)
+          return Object.assign(mine, await opening(visual, { ...d, scene }).finally(() => scene?.close()))
+        }
+        mine.made = make().finally(() => { if (first === mine && !mine.canvas) first = null })
       }
+      const made = await first.made
       if (now !== turn) return
-      const canvas = await preview(visual, { ...d, scene: !!d.backdrop, script: text, audio: soundOf(d, visual) }, { ...first, canvas: copy(first.canvas) })
+      const canvas = await preview(visual, { ...d, scene: !!d.backdrop, script: text, audio: soundOf(d, visual) }, { ...made, canvas: copy(made.canvas) })
       if (now !== turn) return
       if ($('covered').checked) drawCovered(canvas.getContext('2d'))
       const old = box.querySelector('canvas')
@@ -78,12 +86,18 @@ async function refresh() {
   }
   $('shownNote').hidden = !note
   $('shownNote').textContent = note
-  await tiles(text, now)
+  await tiles(text)
 }
 // The room behind the person takes some seconds, the first time longer, so the picture says so.
 async function behind(d, now) {
   const { scene } = await import('./backdrop.js'), box = $('shown')
   return scene(kit, d, new AbortController().signal, (text) => { if (now === turn && !box.querySelector('canvas')) box.replaceChildren(text) })
+}
+// A title is held to the rules for the text. The export stops at what must not be published.
+function advice(title) {
+  const hits = kit.review(title), hit = hits.find((x) => x.blocked) || hits[0]
+  if (hit?.blocked || kit.severe(title)) return '标题包含高风险内容，请先修改。'
+  return hit ? '标题里的“' + hit.word + '”：' + hit.reason : ''
 }
 const soundOf = (d, visual) => d.speaker === 'original' ? visual : kit.get(d.speaker)
 function copy(canvas) {
@@ -91,15 +105,14 @@ function copy(canvas) {
   twin.getContext('2d').drawImage(canvas, 0, 0)
   return twin
 }
-// The small pictures only change with the first words and with the film behind them.
-async function tiles(text, now) {
+// The small pictures only change with the first words and with the film behind them. They are
+// drawn side by side, so that none waits for a font that only another one needs.
+async function tiles(text) {
   const key = text.slice(0, 40) + first?.key
   if (seen === key) return
   seen = key
-  for (const tile of $('looks').children) {
-    await sample(tile.querySelector('canvas'), tile.dataset.look, text, first?.canvas).catch(() => { seen = '' }) // tried again at the next change
-    if (now !== turn && seen !== key) return
-  }
+  await Promise.all(Array.from($('looks').children, (tile) => sample(tile.querySelector('canvas'), tile.dataset.look, text, first?.canvas)
+    .catch(() => { seen = '' }))) // tried again at the next change
 }
 // A film that is played or shown large, with a switch for what the platforms cover. The grey
 // areas lie over it on the page and never get into the film.
@@ -143,6 +156,8 @@ function trial() {
   const chosen = $('music').value, player = document.createElement('audio')
   let address
   $('loudness').disabled = !chosen
+  $('recap').querySelector('.tune')?.remove()
+  if (chosen) $('recap').querySelector('small')?.append(kit.el('span', 'tune', ' · 配乐 ' + (kit.get(chosen) || loops.find((x) => 'loop:' + x.id === chosen)).name))
   $('musicTry').replaceChildren(...(chosen ? [kit.button('试听效果', async () => {
     const d = kit.draft(), visual = kit.get(d.visual), audio = d.speaker === 'mute' ? null : soundOf(d, visual), issue = kit.voiceIssue(d, audio)
     if (!visual) throw Error('请先选择形象或视频')

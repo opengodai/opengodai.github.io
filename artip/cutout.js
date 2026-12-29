@@ -1,7 +1,7 @@
 // Takes the person out of a picture and puts them into a room. The network runs in a worker of
 // its own. What it finds is coarse, so the edge is worked out here on the graphics chip.
 import { only } from './load.js'
-const sides = (wide) => wide ? [512, 320] : [320, 512]
+const sides = (wide) => wide ? [1024, 640] : [640, 1024]
 
 function openWorker() {
   const worker = new Worker('/artip/cutout-worker.js', { type: 'module' }), waiting = new Map()
@@ -60,11 +60,16 @@ function outline({ data, width, height }) {
     return list.findIndex((n) => (sum += n) >= share * all) / list.length
   }
   const top = before(rows, .0005), end = before(rows, .997) + 1 / height
-  // A table cuts a person off, often at an angle, and what stands on it reaches further down. Feet
-  // are narrow as well, but much longer.
-  const low = rows.slice(Math.floor((end - .2 * (end - top)) * height), Math.ceil(end * height)).sort(), usual = low[low.length >> 1]
-  const full = (rows.findLastIndex((n) => n >= .95 * usual) + 1) / height
-  const base = rows[height - 1] > .5 * usual ? 1 : end - full < .12 * (end - top) ? full : end
+  const usual = (from, to) => rows.slice(Math.floor(from * height), Math.ceil(to * height)).sort()[Math.floor((to - from) * height / 2)]
+  const until = (least, to) => (rows.subarray(0, Math.ceil(to * height)).findLastIndex((n) => n >= least) + 1) / height
+  // A table cuts a person off, often at an angle, and arms that lie on it or what stands on it
+  // reach further down. Legs are narrow as well, but much longer.
+  const body = usual((top + end) / 2, end), narrow = end - until(.6 * body, end)
+  let base = rows[height - 1] > .5 * body ? 1 : narrow < .25 * (end - top) ? end - narrow : end
+  if (base < 1) {
+    const full = until(.95 * usual(base - .2 * (base - top), base), base)
+    if (base - full < .12 * (base - top)) base = full
+  }
   return { top, base, high: rows[0] > .02 * width, left: cut[0], right: cut[1], from: before(columns, .1), to: before(columns, .9) }
 }
 // How large the picture is shown and where its corner lies in the film: the person ends at the

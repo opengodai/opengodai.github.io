@@ -79,11 +79,16 @@ export function plan(music, speech, said, level) {
   const voice = db(mean(speech.heard, 0, n, said)) - loud
   gain.fill(voice + pause)
   // A phrase ends where nobody speaks for longer than a breath. Each gets a gain of its own, so
-  // that a soft one is not covered by a loud passage of the music.
+  // that a soft one is not covered by a loud passage of the music. Soft words inside count as well.
+  const free = ([from, to]) => ['heard', 'plain'].map((x) => db(mean(speech[x], from, to, said)) - db(Math.max(mean(music[x], from, to), ...blocks(music[x], from, to))) - least)
   for (let from = said.indexOf(1); from >= 0 && from < n;) {
-    let to = from, next = from
-    for (; next < n && next - to < 28; next++) if (said[next]) to = next + 1
-    const free = ['heard', 'plain'].map((x) => db(mean(speech[x], from, to, said)) - db(Math.max(mean(music[x], from, to), ...blocks(music[x], from, to)))), most = Math.min(voice + under, ...free.map((x) => x - least))
+    const parts = []
+    let to = from
+    for (let i = from; i < n && i - to < 28; i++) if (said[i]) {
+      if (i > to || i === from) parts.push([i, i])
+      parts.at(-1)[1] = to = i + 1
+    }
+    const most = Math.min(voice + under, ...free([from, to]), ...parts.filter(([a, b]) => b - a >= 10).flatMap(free))
     gain.fill(most, Math.max(0, from - 5), Math.min(n, to + 8))
     from = said.indexOf(1, to)
   }

@@ -25,6 +25,12 @@ const fps = 30,
 function open(blob) {
   return new Input({ source: new BlobSource(blob), formats: ALL_FORMATS })
 }
+// Browsers turn a canvas into the range of values that films have, but Safari's engine names the
+// range of the canvas. Players would show such a film pale.
+function nameRange(_, meta) {
+  const colours = meta?.decoderConfig?.colorSpace
+  if (colours) colours.fullRange = false
+}
 
 async function movieTag(input) {
   return (await input.getMetadataTags()).raw?.AIGC
@@ -210,7 +216,7 @@ async function remake(clips, { signal, near = 1, words, update = () => {} }) {
       source.start(starts[i] / fps)
     }
     const audio = mix && await encodeAAC(await mix.startRendering(), count, signal)
-    const canvas = document.createElement('canvas'), film = new CanvasSource(canvas, { codec: 'avc', bitrate: videoRate }), sound = new EncodedAudioPacketSource('aac')
+    const canvas = document.createElement('canvas'), film = new CanvasSource(canvas, { codec: 'avc', bitrate: videoRate, onEncodedPacket: nameRange }), sound = new EncodedAudioPacketSource('aac')
     canvas.width = width
     canvas.height = height
     const ctx = canvas.getContext('2d', { alpha: false })
@@ -1254,7 +1260,7 @@ export async function preview(visual, d, first) {
     ctx.lineWidth = 10
     ctx.strokeStyle = '#090914'
     makeCaptions(script, ctx, width, +d.seconds, null, plainly(d.font), d.place, cuts, visual)(0)
-    if (looked(d)) (await dressed(ctx, { ...d, script, cuts, visual, seconds: +d.seconds }))(0, picture, true)
+    if (looked(d)) (await dressed(ctx, { ...d, script, cuts, visual, source: d.scene ? undefined : visual, seconds: +d.seconds }))(0, picture, true)
   }
   const more = d.ai || visual.design || marked || d.audio?.synthetic
   if (more || d.scene) drawMark(ctx, width, height, markWords(visual, d.audio, d.scene, more))
@@ -1498,7 +1504,7 @@ export async function render({
       timeline,
       lips,
     )
-    const dress = looked({ font, title }) && await dressed(ctx, { font, title, titleTime, place, script, cuts: timeline, visual: lips, seconds, sound: speech })
+    const dress = looked({ font, title }) && await dressed(ctx, { font, title, titleTime, place, script, cuts: timeline, visual: lips, source: scene ? undefined : visual, seconds, sound: speech })
     signal.throwIfAborted()
     output = new Output({
       format: new Mp4OutputFormat(generated ? { metadataFormat: 'mdta' } : {}),
@@ -1507,7 +1513,7 @@ export async function render({
     // A film of a generated picture must not come back as own footage either.
     if (visual.design) delivered ||= still.width + ' × ' + still.height
     if (generated) output.setMetadataTags({ raw: { AIGC: tag, ...(delivered ? { 'ArtIP.generated': delivered } : {}) } })
-    const vid = new CanvasSource(canvas, { codec: 'avc', ...avc })
+    const vid = new CanvasSource(canvas, { codec: 'avc', ...avc, onEncodedPacket: nameRange })
     output.addVideoTrack(vid, { frameRate: fps })
     let music
     if (sound) {

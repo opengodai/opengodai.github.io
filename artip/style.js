@@ -79,22 +79,24 @@ const forTalk = Object.keys(form).slice(0, 7), forNotes = Object.keys(form).filt
 // model was told, and what it only supposes or misses. A painter would paint that too. What is
 // worn on the head stays with the visitor's own person, whose head does not change, and the light
 // has a field of its own. Models count badly, so numbers go as well.
-const theirs = /[@#＠＃]|https?:|www\.|字幕|字样|文字|汉字|字母|台词|标语|标题|商标|品牌|标志|标识|徽标|logo|水印|账号|昵称|二维码|点赞|头像|图标|按钮|界面|五官|脸型|脸庞|长相|相貌|发型|头发|[长短卷直]发|刘海|马尾|胡[子须渣]|肤色|皮肤|皱纹|年龄|年轻|中年|老年|\d ?岁|身材|体型|声音|嗓音/i
+const theirs = /[@#＠＃]|https?:|www\.|字幕|字样|文字|汉字|字母|台词|标语|标题|商标|品牌|标志|标识|徽标|logo|水印|账号|昵称|二维码|点赞|头像|图标|按钮|界面|五官|脸型|脸庞|长相|相貌|发型|头发|[长短卷直]发(?!光)|刘海|马尾|胡[子须渣]|肤色|皮肤|皱纹|年龄|年轻|中年|老年|\d ?岁|身材|体型|声音|嗓音/i
 const unsure = /或|可能|似乎|疑似|大概|不详|闭眼|眨眼|^(?:无|没有|未见|看不|不可见)(?![袖领框肩边])/
-const elsewhere = { outfit: /眼镜|墨镜|口罩|面具|头[饰巾]|发[饰夹箍带]|耳[环钉坠饰机]|(?:^|[^连带])帽(?:[^衫衣]|$)/, scene: /光线|色调|氛围/ }
+const elsewhere = { outfit: /眼镜|墨镜|口罩|面具|头[饰巾]|发[饰夹箍带]|耳[环钉坠饰机]|(?:^|[^连带])帽(?:[^衫衣]|$)/, scene: /光线|氛围|色调(?:[偏为，。；,;]|$)/ }
 const numbers = /(?:[两三四五六七八九十]|\d+)[颗粒个扇盏张把幅盆只条]/g, ends = /[，。；,;\s]+$/
 function tidy(key, text) {
   let out = ''
   for (const part of text.replace(/\s+/g, ' ').replace(numbers, '').match(/[^，。；,;]+[，。；,;]*/g) || []) {
-    const said = out.split(/[，。；,;]/).includes(part.replace(ends, ''))
-    if (said || theirs.test(part) || unsure.test(part.trim()) || elsewhere[key]?.test(part)) continue
+    const bare = part.replace(ends, ''), said = out.split(/[，。；,;]/).includes(bare)
+    // The model calls the opening of a polo shirt or a bare shoulder a round neck on top.
+    const twice = bare === '圆领' && /翻领|立领|polo|露肩|一字领/i.test(out.split(/[。；;]|[内外]搭|搭配/).pop())
+    if (said || twice || theirs.test(part) || unsure.test(part.trim()) || elsewhere[key]?.test(part)) continue
     if ((out + part).replace(ends, '').length > form[key].most) break
     out += part
   }
   return out.replace(ends, '').trim()
 }
 // The model tells where the hands are more truly than it chooses a word for them.
-const busy = /[拿举抬挥捧端]|握着|指[着向点]|比划|手势|打开|摊开/, rest = /[放垂搭叠]|交握/
+const busy = /[拿挥捧]|举(?!止)|抬(?!头)|[端握]着|指[着向点]|比划|手势|打开|摊开/, rest = /放(?!松)|垂(?!直)|[搭叠]|交握/
 // Nothing in an answer is taken on trust. shape is what the pictures themselves tell.
 export function checked(answer, shape, severe) {
   const out = {}
@@ -108,9 +110,9 @@ export function checked(answer, shape, severe) {
   const hands = busy.test(out.motion) ? 'normal' : rest.test(out.motion) ? 'few' : out.hands
   if (hands) out.hands = hands
   // A draft has no field of its own for these two.
-  const name = (key) => form[key].list.find(([id]) => id === out[key])[1]
-  if (out.pose && !/[坐站]/.test(out.motion)) out.motion = tidy('motion', name('pose') + '，' + (out.motion || ''))
-  if (out.camera && out.shape) out.camera = tidy('camera', out.camera + '，' + name('shape'))
+  const called = (key) => form[key].list.find(([id]) => id === out[key])[1]
+  if (out.pose && !/[坐站]/.test(out.motion)) out.motion = tidy('motion', called('pose') + '，' + (out.motion || ''))
+  if (out.camera && out.shape) out.camera = tidy('camera', out.camera + '，' + called('shape'))
   return out
 }
 
@@ -128,23 +130,20 @@ async function still(source, width, height, shape) {
   if (!blob) throw Error()
   return { blob, shape }
 }
-// A phone shows a wide video between two plain dark areas. A wide screenshot may hold an upright
-// video, which the model tells better.
+// An app shows a wide video across the whole phone. Two edges then run from side to side, as far
+// apart as a wide picture is high, or it lies between two dark areas. The model takes such a film
+// for an upright one. In all other pictures it tells the shape well.
 export function framed(pixels, width, height) {
-  const step = Math.max(1, width >> 5), plain = (y) => {
-    let same = 0, all = 0
-    for (let x = 0; x < width; x += step, all++) {
-      const at = (y * width + x) * 4
-      if (pixels[at] < 48 && pixels[at + 1] < 48 && pixels[at + 2] < 48 && Math.abs(pixels[at] - pixels[y * width * 4]) < 7) same++
-    }
-    return same > all * .7
-  }
+  const columns = Array.from({ length: 48 }, (_, i) => Math.floor((i + .5) * width / 48) * 4), edges = [], fits = (rows) => rows > width * .4 && rows < width * .85
+  const apart = (a, b) => Math.abs(pixels[a] - pixels[b]) + Math.abs(pixels[a + 1] - pixels[b + 1]) + Math.abs(pixels[a + 2] - pixels[b + 2])
   let run = 0, best = 0
-  for (let y = 0; y < height; y += 2) {
-    run = plain(y) ? 0 : run + 2
+  for (let y = 0; y < height - 3; y++) {
+    const row = y * width * 4, next = row + 3 * width * 4
+    if (columns.filter((x) => apart(row + x, next + x) > 36).length > 38) edges.push(y)
+    run = columns.filter((x) => Math.max(pixels[row + x], pixels[row + x + 1], pixels[row + x + 2]) < 48 && apart(row + x, row) < 20).length > 33 ? 0 : run + 1
     best = Math.max(best, run)
   }
-  return best > height * .1 && best < width * .85 ? 'landscape' : 'portrait'
+  return fits(best) || edges.some((a) => edges.some((b) => fits(b - a))) ? 'landscape' : ''
 }
 async function fromPicture(file) {
   try {
@@ -231,6 +230,7 @@ function shotPart(kit, signal, tell) {
       const x = last.pictures[i], away = button(kit.icon('close'), () => {
         last.pictures = last.pictures.filter((y) => y !== x)
         draw()
+        tell('')
         if (x.cover) part.gone()
       }, 'away')
       away.setAttribute('aria-label', '去掉第 ' + (i + 1) + ' 张')
@@ -241,11 +241,15 @@ function shotPart(kit, signal, tell) {
   // Files come one after the other, so that there are never more than four pictures.
   function add(files) {
     return part.ready = part.ready.then(async () => {
+      let words = ''
       kit.body.querySelector('.error')?.remove()
       try {
         for (const file of files) {
           const room = limit - last.pictures.length, film = file.type.startsWith('video/')
-          if (room < 1) return kit.toast('最多 4 张图片，多的没有加入')
+          if (room < 1) {
+            words = '最多 4 张图片，多的没有加入。'
+            break
+          }
           if (film) tell('正在从视频里取画面…')
           const found = await (film ? fromFilm(file, room) : fromPicture(file))
           if (signal.aborted) return
@@ -254,7 +258,7 @@ function shotPart(kit, signal, tell) {
         }
       } catch (err) {
         if (!signal.aborted) kit.error(err)
-      } finally { tell('') }
+      } finally { tell(words) }
     })
   }
   signal.addEventListener('abort', draw)

@@ -1,8 +1,8 @@
 // Pictures and clips by the AI service that a visitor has connected with a key of their own.
 // The owner's Mac draws pictures in the same sheet, with the key that it keeps.
-import { services, model, prices, dataURL, draw, startFilm, filmState, fetchFilm } from './services.js'
+import { services, model, prices, dataURL, draw, speak, readyVoices, startFilm, filmState, fetchFilm } from './services.js'
 
-export const yuan = (n) => n ? '约 ' + (n < 1 ? n.toFixed(2) : n.toFixed(1)) + ' 元' : '免费'
+export const yuan = (n) => !n ? '免费' : n < .01 ? '不到 0.01 元' : '约 ' + (n < 1 ? n.toFixed(2) : n.toFixed(1)) + ' 元'
 // The models paint the faces and streets of Europe when nobody tells them where they are.
 const elsewhere = /外国|老外|外籍|欧美|[东西南北]欧|欧洲|非洲|[南北拉]美|[美英法德韩泰]国|日本|印度|俄罗斯|意大利|西班牙|中东|巴黎|伦敦|纽约|东京|首尔|白人|黑人|混血|金发|碧眼|foreign|western|europe|america|africa|japan|korea|india|french|german|italian|british|blond/i
 export const inChina = (words) => elsewhere.test(words) ? words : words + '\n画面里如果有人物，都是当代中国人，环境也是今天的中国。画面里没有多余的文字。'
@@ -42,7 +42,7 @@ const byKey = (conn) => ({
   name: services[conn.service].name, cost: prices[conn.service].picture, terms: services[conn.service].name, make: model(conn.service, 'picture'),
   paint: ({ words, ...wish }) => draw(conn, { words: inChina(words), ...wish }),
 })
-export const open = (kit, conn, kind) => ({ picture: pictureSheet, film: filmSheet })[kind](kit, conn)
+export const open = (kit, conn, kind) => ({ picture: pictureSheet, film: filmSheet, voice: voiceSheet })[kind](kit, conn)
 
 function pictureSheet(kit, conn) {
   const { el, button, show, body } = kit, by = conn ? byKey(conn) : onMac(kit), { name, cost, terms } = by
@@ -91,9 +91,9 @@ function filmSheet(kit, conn) {
     for (const field of fields) field.disabled = true
     status.textContent = '正在提交…'
     try {
-      const wish = { words: inChina(text), seconds: +seconds.value, shape: shape.value, size: size.value, picture: first.picture, signal: control.signal }
+      const advice = await kit.check(text, control.signal), wish = { words: inChina(text), seconds: +seconds.value, shape: shape.value, size: size.value, picture: first.picture, signal: control.signal }
       const { id, model } = await queued(() => startFilm(conn, wish), (t) => { status.textContent = t }, kit, control.signal)
-      kit.follow({ id, model, seconds: seconds.value, note: text.length > 40 ? text.slice(0, 39) + '…' : text, own: conn.service }, key)
+      kit.follow({ id, model, seconds: seconds.value, note: text.length > 40 ? text.slice(0, 39) + '…' : text, own: conn.service, ...(advice ? { advice } : {}) }, key)
     } finally {
       for (const field of fields) field.disabled = false
       status.textContent = ''
@@ -106,6 +106,63 @@ function filmSheet(kit, conn) {
     el('p', 'meta', (cost['720P'] ? '按 2026 年 12 月 29 日的标价估算，费用计入你自己的账户。' : '免费，但队列经常是满的。内容可能用于改进它的产品和模型。') + '生成的人物不会按文案说话，要说话请用 AI 口播。'), status, make)
   kit.cleanup = () => control.abort()
   words.focus()
+}
+
+// Reads the script of the draft aloud, for a photo or for a film whose own sound is not wanted.
+function voiceSheet(kit, conn) {
+  const { el, button, show, body } = kit, d = kit.draft(), text = d.script.trim(), owner = { ...kit.current() }, control = new AbortController(), { signal } = control
+  const films = kit.assets('video').filter((x) => !x.design || x.example), voice = options(kit, [...readyVoices.map(([id, name]) => [name, id]), ...films.map((x) => ['视频里的声音 · ' + x.name, 'film:' + x.id])])
+  const mood = options(kit, [['亲切', 'warm'], ['沉稳', 'calm'], ['热情', 'lively'], ['严肃', 'serious']]), rate = options(kit, [['正常', '1'], ['慢一些', '0.9'], ['快一些', '1.12']])
+  const grant = kit.consent('声音是我本人的，或者我已得到对方同意，可以用来合成新的配音。', kit.likeness()), known = grant.node.hidden, status = el('p', 'tip'), result = el('div')
+  const film = () => films.find((x) => 'film:' + x.id === voice.value), fields = [voice, mood, rate, grant.box], cost = yuan(prices[conn.service].speech * text.length)
+  let url
+  status.setAttribute('role', 'status')
+  const clear = () => {
+    result.replaceChildren()
+    if (url) URL.revokeObjectURL(url)
+    url = ''
+  }
+  const changed = () => {
+    clear()
+    grant.node.hidden = known || !film() || !!film().example
+  }
+  voice.onchange = mood.onchange = rate.onchange = changed
+  const make = button('读出来（' + cost + '）', async () => {
+    if (film() && !film().example && !grant.box.checked) throw Error('请先确认可以使用这个声音。')
+    body.querySelector('.error')?.remove()
+    clear()
+    for (const field of fields) field.disabled = true
+    status.textContent = '正在配音…'
+    try {
+      const { filmVoice, voiceMoods } = await import('/artip/talk.js'), tell = (x) => { status.textContent = x }
+      const id = film() ? await filmVoice(kit, conn, film(), signal, tell) : voice.value
+      tell('正在配音…')
+      const { sound } = await speak(conn, { voice: id, text, mood: voiceMoods[mood.value], rate: +rate.value, signal })
+      const heard = await new OfflineAudioContext(1, 1, 48000).decodeAudioData(await sound.arrayBuffer()), seconds = heard.duration
+      if (key !== kit.token) return
+      const file = new File([kit.wave(heard.getChannelData(0).slice(), heard.sampleRate, 1, true)], 'AI 配音 · ' + text.slice(0, 16).replace(/[\\/:*?"<>|\n]/g, '') + '.wav', { type: 'audio/wav' })
+      url = URL.createObjectURL(file)
+      result.append(kit.media('voice', url), el('p', 'meta', '共 ' + seconds.toFixed(1) + ' 秒。' + (seconds > 60 ? '成片最长 60 秒，后面的读不完，请先精简文案。' : '请听一遍，读错的字可以在文案里换成读音相同的字。')), button('采用配音', async () => {
+        if (kit.draft() !== d || d.script.trim() !== text) throw Error('文案已经改过，请重新配音。')
+        const item = { id: kit.uid(), role: owner.id, kind: 'voice', synthetic: true, script: text, origin: { name: owner.name, created: owner.created, reference: null }, name: file.name, created: Date.now(), blob: file }
+        await kit.save(item, undefined, { owner, inputs: [], signal, valid: () => key === kit.token && kit.active === owner.id })
+        Object.assign(d, { speaker: item.id, seconds: String(Math.min(60, Math.max(1, Math.ceil(seconds)))) })
+        kit.close()
+        kit.creation()
+        kit.toast('已采用配音，成片时长改为 ' + d.seconds + ' 秒')
+      }, 'primary'))
+    } finally {
+      for (const field of fields) field.disabled = false
+      status.textContent = ''
+    }
+  }, 'primary')
+  const key = show('AI 配音', el('p', 'copy', text), el('label', '', '声音', voice), el('div', 'split', el('label', '', '语气', mood), el('label', '', '语速', rate)),
+    el('p', 'meta', '文案' + (films.length ? '和选中的声音' : '') + '会发给' + services[conn.service].name + '，费用计入你自己的账户，有免费额度时先用免费额度。照片不会开口说话，要让人物说话请用 AI 口播。'), grant.node, status, make, result)
+  changed()
+  kit.cleanup = () => {
+    control.abort()
+    clear()
+  }
 }
 
 // The free queue can stay full for hours. Nothing is created and nothing is paid while it is, so the
