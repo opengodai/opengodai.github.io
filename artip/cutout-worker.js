@@ -110,34 +110,20 @@ function weigh(from, share, own, { known, count }) {
   }) }
 }
 
-// Colours that the film has so far shown on the person and hardly anywhere else belong to the
-// person, also where the network misses a part, as long as the person is all around. The answer
-// says for each square how much of its colours are the person's own.
-const shade = (data, i) => (data[i] >> 4) << 8 | (data[i + 1] >> 4) << 4 | data[i + 2] >> 4
-function fill(alpha, data, width, known, { inside, outside }, columns, rows) {
-  return known.map((_, at) => {
-    const column = at % columns, row = Math.floor(at / columns)
-    let sum = 0, count = 0, own = 0
-    for (let y = Math.max(0, row - 1); y <= Math.min(rows - 1, row + 1); y++) for (let x = Math.max(0, column - 1); x <= Math.min(columns - 1, column + 1); x++) {
-      sum += known[y * columns + x]
-      count++
-    }
-    const around = Math.max(0, Math.min(1, (sum / count - .6) * 5))
-    for (let y = row * square; y < (row + 1) * square; y++) for (let i = y * width + column * square, end = i + square; i < end; i++) {
-      const c = shade(data, 4 * i), mine = inside[c] / (inside[c] + outside[c] + 20)
-      own += mine / square ** 2
-      if (mine > .8) alpha[i] += (1 - alpha[i]) * Math.min(1, (mine - .8) * 10) * around
-    }
-    return own
-  })
+// Colours that the film has so far shown on the person and hardly anywhere else are the person's.
+const shade = (data, i) => (data[4 * i] >> 4) << 8 | (data[4 * i + 1] >> 4) << 4 | data[4 * i + 2] >> 4
+function mine(data, i) {
+  const c = shade(data, i)
+  return palette.inside[c] / (palette.inside[c] + palette.outside[c] + 20)
 }
-function learn(alpha, data, { inside, outside }) {
+function learn(alpha, data) {
+  const { inside, outside } = palette
   for (let c = 0; c < inside.length; c++) {
     inside[c] *= .97
     outside[c] *= .97
   }
   for (let i = 0; i < alpha.length; i++) {
-    const c = shade(data, 4 * i)
+    const c = shade(data, i)
     inside[c] += alpha[i]
     outside[c] += 1 - alpha[i]
   }
@@ -167,9 +153,9 @@ function tidy(alpha, width, height) {
 // of the picture for a closer look, as large as the head needs it. It moves on when the head does.
 function nearby(share, columns, rows, old) {
   const top = Math.floor(share.findIndex((n) => n > .5) / columns), head = []
-  for (let x = 0; x < columns; x++) if ([0, 1, 2, 3, 4].some((y) => share[(top + y) * columns + x] > .5)) head.push(x)
+  for (let x = 0; x < columns; x++) if ([0, 1, 2, 3, 4, 5, 6].some((y) => share[(top + y) * columns + x] > .5)) head.push(x)
   if (!head.length) return old
-  const wide = head.at(-1) + 1 - head[0], size = Math.max(.4, Math.min(.8, Math.max(1.25 * wide / columns, 1.8 * wide / rows)))
+  const wide = head.at(-1) + 1 - head[0], size = Math.max(.4, Math.min(.8, Math.max(1.2 * wide / columns, 1.7 * wide / rows)))
   const part = { size, x: stay((head[0] + wide / 2) / columns - size / 2, size), y: stay((top - 1) / rows, size) }
   return old && Math.max(Math.abs(part.x - old.x), Math.abs(part.y - old.y), Math.abs(size - old.size)) < .06 ? old : part
 }
@@ -187,29 +173,30 @@ function carry(part, moves, columns, rows) {
 // counts. The look at an earlier picture still tells where the old room shows, and no more.
 // Things that a picture cuts off are hard to tell, so the closer look fades out at its edges.
 function join(alpha, near, { x, y, size }, data, width, height, earlier) {
-  const left = Math.ceil(x * width), top = Math.ceil(y * height), wide = Math.floor(size * width), high = Math.floor(size * height), line = (wide >> 2) + 3
-  const close = new Float32Array(wide * high), lost = new Float32Array(wide * high), all = new Float32Array(line * ((high >> 2) + 3)), own = new Float32Array(all.length)
-  const place = (i) => (top + Math.floor(i / wide)) * width + left + i % wide, cell = (i) => ((Math.floor(i / wide) >> 2) + 1) * line + (i % wide >> 2) + 1
-  for (let i = 0; i < close.length; i++) {
-    const u = Math.min(width - 1.001, (i % wide + .5) / size - .5), v = Math.min(height - 1.001, (Math.floor(i / wide) + .5) / size - .5), from = Math.floor(v) * width + Math.floor(u)
+  const left = Math.ceil(x * width), top = Math.ceil(y * height), wide = Math.floor(size * width), high = Math.floor(size * height)
+  const close = new Float32Array(wide * high), lost = new Float32Array(wide * high), own = new Float32Array(wide * high)
+  for (let row = 0, i = 0; row < high; row++) for (let column = 0; column < wide; column++, i++) {
+    const u = Math.min(width - 1.001, (column + .5) / size - .5), v = Math.min(height - 1.001, (row + .5) / size - .5), from = (v | 0) * width + (u | 0), at = (top + row) * width + left + column
     close[i] = (1 - v % 1) * ((1 - u % 1) * near[from] + u % 1 * near[from + 1]) + v % 1 * ((1 - u % 1) * near[from + width] + u % 1 * near[from + width + 1])
-    lost[i] = Math.max(0, Math.min(1, (alpha[place(i)] - close[i] - .3) / .4))
-    if (!lost[i]) continue
-    const c = shade(data, 4 * place(i))
-    all[cell(i)] += lost[i]
-    own[cell(i)] += lost[i] * palette.inside[c] / (palette.inside[c] + palette.outside[c] + 1)
+    lost[i] = Math.max(0, Math.min(1, (alpha[at] - close[i] - .3) / .4))
+    if (lost[i]) own[i] = lost[i] * mine(data, at)
   }
-  const around = [-1, 0, 1].flatMap((n) => [n - line, n, n + line]), sum = (list, at) => around.reduce((n, step) => n + list[at + step], 0)
-  for (let i = 0; i < close.length; i++) {
-    const edge = Math.min(i % wide, wide - 1 - i % wide, Math.floor(i / wide), high - 1 - Math.floor(i / wide))
-    const mine = lost[i] && Math.max(0, Math.min(1, (sum(own, cell(i)) / sum(all, cell(i)) - .15) / .2))
-    alpha[place(i)] += Math.min(1, (1 + edge) / 8) * (earlier ? lost[i] * (1 - mine) : 1 - lost[i] * mine) * (close[i] - alpha[place(i)])
+  for (let row = 0, i = 0; row < high; row++) for (let column = 0; column < wide; column++, i++) {
+    if (earlier && !lost[i]) continue
+    let all = 0, sum = 0 // the surroundings decide as well, so that no specks remain
+    if (lost[i]) for (let dy = -4; dy < 5; dy++) for (let dx = -4; dx < 5; dx++) if (lost[i + dy * wide + dx]) {
+      all += lost[i + dy * wide + dx]
+      sum += own[i + dy * wide + dx]
+    }
+    const kept = all && Math.max(0, Math.min(1, (sum / all - .15) / .2)), at = (top + row) * width + left + column
+    const edge = Math.min(1, (1 + Math.min(column, wide - 1 - column, row, high - 1 - row)) / 8)
+    alpha[at] += edge * (earlier ? lost[i] * (1 - kept) : 1 - lost[i] * kept) * (close[i] - alpha[at])
   }
 }
-// The mean of the pixels in each square.
-function shares(alpha, width, columns, rows) {
+// The mean of something in each square. Every second pixel of every second line will do.
+function shares(of, width, columns, rows) {
   const share = Array(columns * rows).fill(0)
-  for (let i = 0; i < alpha.length; i++) share[Math.floor(i / width / square) * columns + Math.floor(i % width / square)] += alpha[i] / square ** 2
+  for (let y = 0; y < rows * square; y += 2) for (let x = 0; x < width; x += 2) share[(y / square | 0) * columns + (x / square | 0)] += 4 * of(y * width + x) / square ** 2
   return share
 }
 
@@ -222,9 +209,12 @@ function colours(data) {
 // The grey picture with a margin, so that no movement leads out of it.
 function shades(data, width, height) {
   const grey = new Uint8Array((width + 2 * margin) * (height + 2 * margin))
-  for (let i = 0, y = -margin; y < height + margin; y++) for (let x = -margin; x < width + margin; x++, i++) {
-    const at = 4 * (Math.max(0, Math.min(height - 1, y)) * width + Math.max(0, Math.min(width - 1, x)))
-    grey[i] = .3 * data[at] + .59 * data[at + 1] + .11 * data[at + 2]
+  for (let i = 0, y = -margin; y < height + margin; y++) {
+    const line = Math.max(0, Math.min(height - 1, y)) * width
+    for (let x = -margin; x < width + margin; x++, i++) {
+      const at = 4 * (line + (x < 0 ? 0 : x < width ? x : width - 1))
+      grey[i] = .3 * data[at] + .59 * data[at + 1] + .11 * data[at + 2]
+    }
   }
   return grey
 }
@@ -258,8 +248,8 @@ async function cut({ bitmap, fresh }) {
   // After a cut most of the picture is new. In one scene it is never more than a quarter. The
   // person mostly is the same, so the colours stay known.
   if (way?.from.filter((at) => at < 0).length > .4 * columns * rows) way = before = null
-  const alpha = await answer, found = shares(alpha, width, columns, rows), near = nearby(before?.known || found, columns, rows, before?.near)
-  if (!before) learn(alpha, data, palette)
+  const alpha = await answer, found = shares((i) => alpha[i], width, columns, rows), near = nearby(before?.known || found, columns, rows, before?.near)
+  if (!before) learn(alpha, data)
   // The closer look takes as long as the first one. It is for every fourth picture, and for those
   // in which a part of the head is missing. In between the last one is kept and goes with the head.
   let { closer, part, age = 9 } = before || {}
@@ -271,12 +261,12 @@ async function cut({ bitmap, fresh }) {
   }
   if (closer) join(alpha, closer, part, data, width, height, age > 0)
   bitmap.close()
-  const own = before && fill(alpha, data, width, before.known, palette, columns, rows)
+  const own = before && shares((i) => mine(data, i), width, columns, rows)
   tidy(alpha, width, height)
-  const share = shares(alpha, width, columns, rows)
+  const share = shares((i) => alpha[i], width, columns, rows)
   const { trust, known, count } = before ? weigh(way.from, share, own, before) : { trust: 1, known: share, count: share.map(() => 1) }
   before = { grey, known, count, near, closer, part, age, moves: way?.moves }
-  if (trust > .5) learn(alpha, data, palette)
+  if (trust > .5) learn(alpha, data)
   for (let i = 0; i < alpha.length; i++) data[4 * i + 3] = Math.round(255 * alpha[i])
   const steps = new Float32Array(share.flatMap((_, i) => way ? [way.moves[2 * i], way.moves[2 * i + 1], sooner(own[i]), way.from[i] < 0 ? 0 : 1] : [0, 0, 0, 0]))
   return { data, width, height, steps, columns, rows, trust, fresh: !way }

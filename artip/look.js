@@ -676,8 +676,8 @@ export async function cover(ctx, id, text) {
   const { width, height } = ctx.canvas, tall = height > width, title = (lookOf(id) || lookOf('pop')).title, style = { ...title, size: title.size * 1.45 }
   await loadFont(style.font)
   if (!text.trim()) return
-  const head = headOn(ctx, { x: 0, y: 0, width, height }), cut = tall ? Math.min(height, width * 4 / 3) : height
-  const last = (height + cut) / 2 - cut * .06, from = Math.min(Math.max(head ? head.chin + height * .02 : 0, height * (tall ? .5 : .55)), last - height * .16)
+  const view = small(ctx.canvas), head = headIn(view.data, view.width, view.height), cut = tall ? Math.min(height, width * 4 / 3) : height
+  const last = (height + cut) / 2 - cut * .06, from = Math.min(Math.max(head ? (head.chin + .02) * height : 0, height * (tall ? .5 : .55)), last - height * .16)
   ctx.save()
   const k = unit(ctx), { lines, size } = headline(ctx, style, text.trim(), { width: width * .88, height: last - from })
   ctx.restore()

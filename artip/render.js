@@ -981,9 +981,11 @@ function interleave(pcm, signal) {
 
 // With fit the range ends where the sound does: in a short film it may stop a little
 // before the last picture.
-export async function extractWave(file, begin, length, signal, wave, fit = false) {
+// fit takes what is there when the sound is shorter than asked for. invented is a film of somebody
+// whom AI has drawn on purpose, so that its mark is no surprise.
+export async function extractWave(file, begin, length, signal, wave, fit = false, invented = false) {
   return readSound(file, signal, async input => {
-    if (await markedMovie(input)) throw Error(markedTrack)
+    if (!invented && await markedMovie(input)) throw Error(markedTrack)
     signal.throwIfAborted()
     const video = await input.getPrimaryVideoTrack()
     if (!video) throw Error('缺少视频轨道')

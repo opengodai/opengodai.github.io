@@ -80,6 +80,8 @@ export function pieces(text, most) {
   }
   return out.map((x) => x.trim()).filter((x) => letters(x))
 }
+// Several texts, an empty line between them, become several clips.
+export const texts = (all) => all.split(/\n\s*\n/).map((x) => x.trim()).filter((x) => letters(x))
 // The parts of a piece that are shown and pointed at one after the other, and when they are heard.
 export function timedParts(text, words, seconds, lead) {
   const parts = shownParts(text)
@@ -123,7 +125,7 @@ async function request(step, data, signal, type = 'json') {
 const mac = (kit) => {
   const can = kit.studio.talk, far = globalThis.artipRemote === true
   return {
-    id: 'mac', most: 44, pieces: can.parts || 1, can: { own: can.own, words: can.words, moods: !!can.moods, shapes: can.shapes?.length > 1, few: !!can.parts },
+    id: 'mac', most: 44, pieces: can.parts || 1, total: can.parts || 1, can: { own: can.own, words: can.words, moods: !!can.moods, shapes: can.shapes?.length > 1, few: !!can.parts },
     limit: () => far && 95e6, // the way through the internet takes no more
     price: (seconds) => kit.minutes(Math.round(kit.studio.localVideo.seconds[10] * 1.7 * Math.max(1, seconds / 10))),
     busy: '期间电脑会比较忙。',
@@ -150,11 +152,9 @@ const mac = (kit) => {
         ...(this.can.moods ? { mood: wish.mood } : {}), ...(this.can.shapes ? { shape: wish.shape } : {}) }, signal)
       return { picture: await request('file', { talk_id, name: 'picture' }, signal, 'blob'), note: plain === true ? '这次没有看清衣服的样式，只按颜色画了素色上衣。在 Mac 上打开 LM Studio，再点“换一张画面”，就会照着视频里的衣服画。' : '' }
     },
-    async order(work, wish, signal) {
-      const list = []
-      for (const part of work.said.keys())
-        list.push(await request('film', { talk_id: work.id, ...(work.said.length > 1 ? { part } : {}), ...(this.can.moods ? { mood: wish.mood } : {}), ...(this.can.few && wish.hands === 'few' ? { hands: 'few' } : {}) }))
-      return list.map((x) => ({ id: x.video_id, model: x.model, seconds: x.seconds }))
+    async order(work, wish, part, signal) {
+      const x = await request('film', { talk_id: work.id, ...(work.said.length > 1 ? { part } : {}), ...(this.can.moods ? { mood: wish.mood } : {}), ...(this.can.few && wish.hands === 'few' ? { hands: 'few' } : {}) })
+      return { id: x.video_id, model: x.model, seconds: x.seconds }
     },
   }
 }
@@ -162,7 +162,7 @@ const mac = (kit) => {
 // ---- the service of a visitor
 const REST = .4 // seconds after the last word, in which the mouth closes
 const cloud = (kit, conn) => ({
-  id: conn.service, own: conn.service, most: 55, pieces: 5, can: { own: true, words: true, moods: true, shapes: true, few: true, sharp: true, hair: true, rate: true, voices: true, goods: true },
+  id: conn.service, own: conn.service, most: 55, pieces: 5, total: 15, can: { own: true, words: true, moods: true, shapes: true, few: true, sharp: true, hair: true, rate: true, voices: true, goods: true },
   limit: () => 0,
   price: (seconds, wish) => yuan(prices[conn.service].talk[wish.sharp] * seconds),
   busy: '费用计入你自己的' + services[conn.service].name + '账户，按 2026 年 12 月 29 日的标价估算。',
@@ -183,14 +183,9 @@ const cloud = (kit, conn) => ({
     const faces = work.faces.slice(0, 3 - !!room - !!wish.goods) // the model takes three pictures in all
     return { picture: await draw(conn, { words: portraitWords(wish, faces.length, !!room), pictures: [...faces, ...(room ? [room] : []), ...(wish.goods ? [wish.goods] : [])], shape: wish.shape === 'landscape' ? '16:9' : '9:16', signal }), note: '' }
   },
-  async order(work, wish, signal, tell) {
-    const picture = await jpeg(work.picture), list = []
-    for (const [i, x] of work.said.entries()) {
-      tell(work.said.length > 1 ? '正在提交第 ' + (i + 1) + ' 段，共 ' + work.said.length + ' 段…' : '正在提交…')
-      const { id, model } = await startTalk(conn, { picture, sound: x.sound, url: x.url, seconds: x.seconds, words: filmWords(x.parts, wish, x.text), size: wish.sharp, signal })
-      list.push({ id, model, seconds: String(Math.ceil(x.seconds)) })
-    }
-    return list
+  async order(work, wish, part, signal) {
+    const x = work.said[part], { id, model } = await startTalk(conn, { picture: await jpeg(work.picture), sound: x.sound, url: x.url, seconds: x.seconds, words: filmWords(x.parts, wish, x.text), size: wish.sharp, signal })
+    return { id, model, seconds: String(Math.ceil(x.seconds)) }
   },
 })
 // The voice of a video is made once and stays in the account of the visitor.
@@ -198,7 +193,7 @@ export async function filmVoice(kit, conn, film, signal, tell) {
   const known = saidBefore()[film.id]
   if (known?.service === conn.service) return known.voice
   tell('正在从视频里提取声音，约半分钟…')
-  const voice = await cloneVoice(conn, await speech(kit, film.blob, signal), signal)
+  const voice = await cloneVoice(conn, await speech(kit, film, signal), signal)
   localStorage.setItem('artip-voices', JSON.stringify({ ...saidBefore(), [film.id]: { service: conn.service, voice } }))
   return voice
 }
@@ -248,8 +243,8 @@ async function jpeg(picture) {
   return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .94))
 }
 // Up to 20 seconds in which somebody speaks, mono and as loud as speech should be.
-async function speech(kit, film, signal) {
-  const { extractWave, filmFacts } = await import('/artip/render.js'), { seconds } = await filmFacts(film), read = (from, span) => extractWave(film, from, span, signal, kit.wave, true)
+async function speech(kit, { blob, example }, signal) {
+  const { extractWave, filmFacts } = await import('/artip/render.js'), { seconds } = await filmFacts(blob), read = (from, span) => extractWave(blob, from, span, signal, kit.wave, true, !!example)
   const whole = await read(0, Math.min(59, seconds)), found = await kit.referenceWindow(whole, 200)
   const cut = found ? await read(found.begin, found.len) : whole, head = new DataView(await cut.slice(0, 44).arrayBuffer()), channels = head.getUint16(22, true), rate = head.getUint32(24, true)
   const all = new Float32Array(await cut.slice(44, 44 + head.getUint32(40, true)).arrayBuffer()), one = new Float32Array(Math.min(20 * rate, Math.floor(all.length / channels)))
@@ -398,7 +393,7 @@ export function open(kit, conn) {
   const input = (value, placeholder, maxLength = 200) => Object.assign(el('input'), { maxLength, value: typeof value === 'string' ? value : '', placeholder })
   const source = choice(kit, '人物', films.map((x) => [x.id, x.name.replace(/^示例人物-|\.\w{2,4}$/g, ''), null]), last.source)
   source.rail.append(button(el('span', '', '＋ 导入视频'), bring, 'look'))
-  const line = Object.assign(el('textarea'), { maxLength: by.pieces > 1 ? 400 : 60, rows: 5, value: last.text || kit.text(), placeholder: '例如，大家好，欢迎来到我的小店，今天给大家介绍一款新茶。' })
+  const line = Object.assign(el('textarea'), { maxLength: by.pieces > 1 ? 1200 : 60, rows: 5, value: last.text || kit.text(), placeholder: '例如，大家好，欢迎来到我的小店，今天给大家介绍一款新茶。' })
   const room = choice(kit, '场景', [...rooms.map(([id, name]) => [id, name, '/artip/rooms/' + id + '.jpg']), ...(can.own ? [['own', '自己的图片', '']] : []), ...(can.words ? [['words', '自己写', '']] : [])], last.room)
   const place = input(last.place, '例如，海边的咖啡馆，白天，窗外是沙滩')
   const pictures = [...kit.assets('image'), ...kit.backdrops()], shown = pick(pictures.map((x) => [x.id, x.name]).concat(pictures.length ? [] : [['', '角色里还没有图片']]), last.shown)
@@ -438,8 +433,9 @@ export function open(kit, conn) {
     shownLabel.hidden = room.value !== 'own'
     lookLabel.hidden = wear.value !== 'own'
     grant.node.hidden = invented() || granted
-    const seconds = Math.round(speakSeconds(line.value) / rate.value), n = Math.max(1, Math.ceil(letters(line.value) / by.most))
-    count.textContent = !seconds ? '每 10 秒约 43 个字。' + (by.pieces > 1 ? '最长约 60 秒，长文案会自动分段再接成一条。' : '一段最长约 11 秒。')
+    const seconds = Math.round(speakSeconds(line.value) / rate.value), n = Math.max(1, Math.ceil(letters(line.value) / by.most)), each = texts(line.value).map((x) => Math.max(1, Math.round(speakSeconds(x) / rate.value)))
+    count.textContent = !seconds ? '每 10 秒约 43 个字。' + (by.pieces > 1 ? '最长约 60 秒，长文案会自动分段再接成一条。空一行再写，可以一次做几条。' : '一段最长约 11 秒。')
+      : each.length > 1 ? '共 ' + each.length + ' 条，约 ' + each.join('、') + ' 秒' + (each.some((x) => x > 57) ? '。有一条太长了，每条请控制在 60 秒以内。' : '，生成' + by.price(each.reduce((a, b) => a + Math.max(2, b), 0), wished()) + '。')
       : '约 ' + Math.max(1, seconds) + ' 秒' + (n > 1 ? '，分 ' + n + ' 段生成后接成一条' : '') + (seconds > 57 ? '。太长了，请控制在 60 秒以内。' : '，生成' + by.price(Math.max(2, seconds), wished()) + '。')
     Object.assign(last, wished(), { source: source.value, text: line.value, look: look.value, place: place.value, shown: shown.value })
     clear()
@@ -461,14 +457,20 @@ export function open(kit, conn) {
     if (!invented() && !grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
     if (by.limit() && work?.source !== film.id && film.blob.size > by.limit())
       throw Error('这段视频超过 95 MB，经公网传不到工作室。请截取 30 秒左右说话清楚的一段，重新导入后再试。')
-    const list = pieces(text, by.most)
-    if (list.length > by.pieces || speakSeconds(text) > 58) throw Error('台词太长。' + (by.pieces > 1 ? '一条口播最长约 60 秒，请控制在 240 个字以内。' : '一段最长约 11 秒，请控制在 45 个字以内。'))
-    return { text, film, wish, list }
+    // groups says which pieces belong to one text.
+    const list = [], groups = texts(text).map((one) => {
+      const cut = pieces(one, by.most), from = list.length
+      if (cut.length > by.pieces || speakSeconds(one) > 58) throw Error('台词太长。' + (by.pieces > 1 ? '一条口播最长约 60 秒，请控制在 240 个字以内。' : '一段最长约 11 秒，请控制在 45 个字以内。'))
+      list.push(...cut)
+      return { text: one, from, to: list.length }
+    })
+    if (list.length > by.total) throw Error('一次做不了这么多。请先做前面几条，剩下的下次再做。')
+    return { text, film, wish, list, groups }
   }
   const lock = (on) => { for (const field of [...fields, make, ...body.querySelectorAll('button')]) field.disabled = on }
   const tell = (text) => { if (key === kit.token) status.textContent = text }
   const prepare = (again) => async () => {
-    const { text, film, wish, list } = ready()
+    const { text, film, wish, list, groups } = ready()
     lock(true)
     body.querySelector('.error')?.remove()
     clear()
@@ -480,11 +482,12 @@ export function open(kit, conn) {
       if (again === 'voice' || work.spoken !== spoken) {
         delete work.spoken
         work.said = await by.say(work, list, { ...wish, says: last.says }, again === 'voice', signal, tell)
-        Object.assign(work, { spoken, text })
+        Object.assign(work, { spoken, groups, ordered: [] })
       }
       // The picture stays while only the words change: what is drawn in it comes out differently each time.
       if (again === 'picture' || !work.picture || work.drawn !== drawn(wish)) {
         delete work.picture
+        work.ordered = []
         const place = wish.room === 'own' ? await jpeg(kit.get(wish.place).blob) : wish.place, goods = kit.get(wish.goods) && await jpeg(kit.get(wish.goods).blob), whole = { ...wish, place, goods }
         Object.assign(work, await by.paint(work, whole, signal, tell), { drawn: drawn(wish), wish: whole })
       }
@@ -493,7 +496,7 @@ export function open(kit, conn) {
       if (key !== kit.token) return
       const seconds = work.said.reduce((n, x) => n + Math.ceil(x.seconds || 0), 0)
       const image = Object.assign(el('img', 'extract'), { src: link(work.picture), alt: '视频的第一帧' })
-      result.replaceChildren(el('h3', '', '声音'), ...work.said.flatMap((x) => [kit.media('voice', link(x.sound)), el('small', '', x.heard ? '识别出的内容：' + x.heard : x.text)]), misread(),
+      result.replaceChildren(el('h3', '', '声音'), ...work.said.flatMap((x, i) => [...(work.groups.length > 1 && work.groups.some((g) => g.from === i) ? [el('b', '', '第 ' + (work.groups.findIndex((g) => g.from === i) + 1) + ' 条')] : []), kit.media('voice', link(x.sound)), el('small', '', x.heard ? '识别出的内容：' + x.heard : x.text)]), misread(),
         el('h3', '', '画面'), image, el('p', 'tip', '这是视频的第一帧。' + (conn ? '人物是照着视频里的人重新画的，请看一下像不像、衣服和手有没有画好。' : '脸和头发来自视频，身体和衣服' + (wish.wear ? '重新画过' : '照着视频重新画过') + '，请看一下是否合适。') +
           '口型、表情和手势会按上面的声音生成，' + by.price(seconds, wish) + '，' + by.busy),
         ...[work.note, advice].filter(Boolean).map((x) => el('p', 'riskNote', x)),
@@ -532,12 +535,28 @@ export function open(kit, conn) {
   const film_ = async () => {
     if (!invented() && !grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
     if (!work?.said || !work.picture) throw Error('请先点“提取形象和声音”。')
-    // The clip belongs to what was just seen and heard, and to this role.
-    const { text, said, wish, asked, source: from } = work
+    // The clips belong to what was just seen and heard, and to this role. What has been ordered is
+    // not ordered again when a later piece was refused: each of them may cost money.
+    const { said, wish, asked, source: from, groups, ordered } = work, several = groups.length > 1
     lock(true)
     try {
-      const list = await by.order(work, wish, undefined, tell), all = list.map((x, i) => ({ ...x, parts: said[i].parts }))
-      kit.follow({ ...all[0], seconds: String(all.reduce((n, x) => n + +x.seconds, 0)), note: '口播 · ' + kit.shortNote(text), talk: text, role: owner, pose: wish.pose, made: { ...asked, from }, ...(by.own ? { own: by.own } : {}), ...(all.length > 1 ? { pieces: all } : {}) }, key)
+      for (const group of groups) {
+        for (let i = group.from; i < group.to; i++) if (!ordered[i]) {
+          tell(said.length > 1 ? '正在提交第 ' + (i + 1) + ' 段，共 ' + said.length + ' 段…' : '正在提交…')
+          ordered[i] = { ...await by.order(work, wish, i), parts: said[i].parts }
+        }
+        const all = ordered.slice(group.from, group.to)
+        if (all[0].done) continue
+        all[0].done = true
+        const clips = all.map(({ done, ...x }) => x)
+        kit.follow({ ...clips[0], seconds: String(clips.reduce((n, x) => n + +x.seconds, 0)), note: '口播 · ' + kit.shortNote(group.text), talk: group.text, role: owner, pose: wish.pose, made: { ...asked, from }, ...(by.own ? { own: by.own } : {}), ...(clips.length > 1 ? { pieces: clips } : {}) }, several ? null : key)
+      }
+      work.ordered = []
+      if (several && key === kit.token) {
+        kit.close()
+        kit.go('works')
+        kit.toast('已提交 ' + groups.length + ' 条，在这里查看进度')
+      }
     } finally {
       lock(false)
       tell('')

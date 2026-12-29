@@ -1,6 +1,6 @@
 import { review, severe, adopted, provenance } from './policy.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.8.0',
+  version = '0.9.0',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -599,6 +599,8 @@ function media(kind, url, name = '', visual) {
     m.playsInline = true
     const cover = kind === 'job' && get(visual)
     if (cover?.kind === 'image') m.poster = src(cover)
+    // Safari shows a black field before the first play, unless it is asked for a moment of the film.
+    else if (m.tagName === 'VIDEO') url += '#t=0.001'
   }
   m.src = url
   return m
@@ -4925,7 +4927,7 @@ const minutes = (seconds) => seconds < 60 ? '不到 1 分钟' : '约 ' + Math.ro
 // This Mac makes the clip itself. That costs time and no money, and only Claude
 // ever receives the description, if it is asked to write it out in detail.
 function localVideoSheet(from) {
-  const { model, size, seconds: times } = studio.localVideo, claude = studio.claude, control = new AbortController()
+  const { model, size, seconds: times, picture: takes } = studio.localVideo, claude = studio.claude, control = new AbortController()
   const prompt = Object.assign(el('textarea'), { maxLength: 2000, rows: 4, value: videoPrompt,
     placeholder: '例如，清晨的海边灯塔，海浪拍打礁石，镜头平稳向前推进，自然光' })
   const seconds = el('select'), ratio = el('select'), facts = el('p', 'meta'), status = el('p', 'tip')
@@ -4933,6 +4935,8 @@ function localVideoSheet(from) {
   seconds.value = from?.seconds || '10'
   ratio.append(new Option('竖屏 9∶16', '9:16'), new Option('横屏 16∶9', '16:9'))
   ratio.value = from?.aspect_ratio || (draft().orientation === 'landscape' ? '16:9' : '9:16')
+  const images = takes ? assets('image') : [], first = el('select')
+  first.append(new Option('不用，直接生成', ''), ...images.map((x) => new Option(x.name, x.id)))
   status.setAttribute('role', 'status')
   const grant = claude && consent('我同意把描述发送给 Claude（Anthropic）改写，占用本机登录的 Claude 账户用量。', 'text-Claude')
   const reset = () => {
@@ -4941,15 +4945,14 @@ function localVideoSheet(from) {
   }
   prompt.oninput = seconds.onchange = ratio.onchange = reset
   reset()
-  const wanted = () => {
-    const text = prompt.value.trim()
+  const wanted = async () => {
+    const text = prompt.value.trim(), picture = images.find((x) => x.id === first.value)
     if (!text || severe(text)) throw Error('请填写安全的画面描述。')
-    return { model, prompt: text, seconds: seconds.value, aspect_ratio: ratio.value, size }
+    return { model, prompt: text, seconds: seconds.value, aspect_ratio: ratio.value, size, ...(picture ? { picture: await firstPicture(picture.blob, ratio.value) } : {}) }
   }
   const write = button('让 Claude 写成详细描述', async () => {
-    const data = wanted()
     if (!grant.box.checked) throw Error('请先确认把描述发送给 Claude。')
-    const fields = [prompt, seconds, ratio, grant.box, plain]
+    const data = await wanted(), fields = [prompt, seconds, ratio, first, grant.box, plain]
     for (const field of fields) field.disabled = true
     status.textContent = 'Claude 正在改写，通常需要十几秒…'
     try {
@@ -4965,7 +4968,7 @@ function localVideoSheet(from) {
     }
   }, 'primary')
   const plain = button(claude ? '按原文生成' : '开始生成', async () => {
-    const data = wanted()
+    const data = await wanted()
     await startClip(data, data.prompt, () => key === token)
   }, claude ? '' : 'primary')
   const key = show('AI 生成视频', ...taskRows(),
@@ -4973,6 +4976,7 @@ function localVideoSheet(from) {
       shotSheet, 'quick')] : []),
     el('label', '', '画面描述', prompt),
     el('div', 'split', el('label', '', '时长', seconds), el('label', '', '画幅', ratio)),
+    ...(images.length ? [el('label', '', '从这张图开始动', first)] : []),
     facts,
     el('p', 'tip', (claude
       ? '画面由这台 Mac 生成，视频不会上传。LTX-2.5 更能照着详细的英文描述来画，可以先请 Claude 改写，核对后再生成。只有改写时才会发送描述。'
@@ -4980,6 +4984,14 @@ function localVideoSheet(from) {
     ...(claude ? [grant.node, status, write] : []), plain)
   cleanup = () => control.abort()
   prompt.focus()
+}
+// The clip begins with a picture of the role, cut to the shape that the model draws.
+async function firstPicture(blob, ratio) {
+  const picture = await createImageBitmap(blob), canvas = Object.assign(document.createElement('canvas'), ratio === '9:16' ? { width: 768, height: 1280 } : { width: 1280, height: 768 })
+  const scale = Math.max(canvas.width / picture.width, canvas.height / picture.height), w = picture.width * scale, h = picture.height * scale
+  canvas.getContext('2d').drawImage(picture, (canvas.width - w) / 2, (canvas.height - h) * .4, w, h)
+  picture.close()
+  return canvas.toDataURL('image/jpeg', .94).split(',')[1]
 }
 async function writeShot(data, claude, signal) {
   let reply

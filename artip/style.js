@@ -81,14 +81,14 @@ const forTalk = Object.keys(form).slice(0, 7), forNotes = Object.keys(form).filt
 // has a field of its own. Models count badly, so numbers go as well.
 const theirs = /[@#＠＃]|https?:|www\.|字幕|字样|文字|汉字|字母|台词|标语|标题|商标|品牌|标志|标识|徽标|logo|水印|账号|昵称|二维码|点赞|头像|图标|按钮|界面|五官|脸型|脸庞|长相|相貌|发型|头发|[长短卷直]发(?!光)|刘海|马尾|胡[子须渣]|肤色|皮肤|皱纹|年龄|年轻|中年|老年|\d ?岁|身材|体型|声音|嗓音/i
 const unsure = /或|可能|似乎|疑似|大概|不详|闭眼|眨眼|^(?:无|没有|未见|看不|不可见)(?![袖领框肩边])/
-const elsewhere = { outfit: /眼镜|墨镜|口罩|面具|头[饰巾]|发[饰夹箍带]|耳[环钉坠饰机]|(?:^|[^连带])帽(?:[^衫衣]|$)/, scene: /光线|氛围|色调(?:[偏为，。；,;]|$)/ }
+const elsewhere = { outfit: /眼镜|墨镜|口罩|面具|头[饰巾]|发[饰夹箍带]|耳[环钉坠饰机]|(?:^|[^连带])帽(?:[^衫衣]|$)|桌面|墙面|背景/, scene: /光线|氛围|色调(?:[偏为，。；,;]|$)/ }
 const numbers = /(?:[两三四五六七八九十]|\d+)[颗粒个扇盏张把幅盆只条]/g, ends = /[，。；,;\s]+$/
 function tidy(key, text) {
   let out = ''
   for (const part of text.replace(/\s+/g, ' ').replace(numbers, '').match(/[^，。；,;]+[，。；,;]*/g) || []) {
     const bare = part.replace(ends, ''), said = out.split(/[，。；,;]/).includes(bare)
     // The model calls the opening of a polo shirt or a bare shoulder a round neck on top.
-    const twice = bare === '圆领' && /翻领|立领|polo|露肩|一字领/i.test(out.split(/[。；;]|[内外]搭|搭配/).pop())
+    const twice = /^圆领口?$/.test(bare) && /翻领|立领|polo|露肩|一字领/i.test(out.split(/[。；;]|[内外]搭|搭配/).pop())
     if (said || twice || theirs.test(part) || unsure.test(part.trim()) || elsewhere[key]?.test(part)) continue
     if ((out + part).replace(ends, '').length > form[key].most) break
     out += part
@@ -96,7 +96,7 @@ function tidy(key, text) {
   return out.replace(ends, '').trim()
 }
 // The model tells where the hands are more truly than it chooses a word for them.
-const busy = /[拿挥捧]|举(?!止)|抬(?!头)|[端握]着|指[着向点]|比划|手势|打开|摊开/, rest = /放(?!松)|垂(?!直)|[搭叠]|交握/
+const busy = /[拿挥捧]|举(?!止)|抬(?!头)|[端握]着|指[着向点]|比划|手势|打开|摊开/, rest = /放(?!松)|垂(?!直)|[搭叠]|交握|手在[^，。；]{1,4}(?:前|侧|上|位置)(?:[，。；]|$)/
 // Nothing in an answer is taken on trust. shape is what the pictures themselves tell.
 export function checked(answer, shape, severe) {
   const out = {}
@@ -109,6 +109,10 @@ export function checked(answer, shape, severe) {
   if (shape) out.shape = shape
   const hands = busy.test(out.motion) ? 'normal' : rest.test(out.motion) ? 'few' : out.hands
   if (hands) out.hands = hands
+  // What stands in the room or is worn is no prop, whatever colour it is given.
+  const known = (out.scene || '') + (out.outfit || ''), props = (out.props || '').split('，').filter((x) => !known.includes(x.slice(-2))).join('，')
+  if (props) out.props = props
+  else delete out.props
   // A draft has no field of its own for these two.
   const called = (key) => form[key].list.find(([id]) => id === out[key])[1]
   if (out.pose && !/[坐站]/.test(out.motion)) out.motion = tidy('motion', called('pose') + '，' + (out.motion || ''))
