@@ -51,6 +51,12 @@ export async function filmFacts(blob) {
   finally { input.dispose() }
 }
 // Single pictures of a film at these shares of its length.
+// Whether a film carries the mark for what AI has made.
+export async function markedFilm(blob) {
+  const input = open(blob)
+  try { return !!(await markedMovie(input)) }
+  finally { input.dispose() }
+}
 export async function* stills(blob, shares) {
   const input = open(blob)
   try {
@@ -1183,8 +1189,24 @@ export async function reviewFrames(job, canvas, player, signal, fail) {
   }
 }
 
-export async function preview(visual, d) {
-  const portrait = d.orientation === 'portrait'
+// The times of the pictures that a film takes from its source.
+const moments = (timeline, count, origin) => (timeline || [{ start: 0, end: count }]).flatMap(({ start, end }) =>
+  Array.from({ length: end - start }, (_, i) => origin + (start + i + 0.5) / fps))
+// What a scene behind a person has to see before it begins: pictures from all over the film, and
+// the first ones backwards, so that it is sure of the person when the film starts.
+async function prepare(scene, track, times) {
+  const size = { width: await track.getDisplayWidth(), height: await track.getDisplayHeight() }, small = size.width > size.height ? { width: 960 } : { height: 960 }
+  await scene.start(size, () => new CanvasSink(track, { ...small, poolSize: 1 }).canvasesAtTimestamps(
+    Array.from({ length: 12 }, (_, i) => times[Math.floor((i + .5) * times.length / 12)])), async () => {
+    const first = []
+    for await (const picture of new CanvasSink(track, small).canvasesAtTimestamps(times.slice(0, 9))) first.unshift(picture)
+    return first
+  })
+}
+// A film's first picture before anything is written on it. The page keeps it while looks are tried.
+// d holds the settings of a draft and, as scene, the room behind the person.
+export async function opening(visual, d) {
+  const { scene } = d, portrait = d.orientation === 'portrait'
   const canvas = document.createElement('canvas')
   const w = (canvas.width = portrait ? 1080 : 1920),
     h = (canvas.height = portrait ? 1920 : 1080)
@@ -1194,6 +1216,7 @@ export async function preview(visual, d) {
     if (visual.kind === 'video') {
       input = open(visual.blob)
       const video = await input.getPrimaryVideoTrack()
+      if (scene) await prepare(scene, video, moments(d.cuts, Math.round(+d.seconds * fps), await video.getFirstTimestamp()))
       const frame = await new CanvasSink(video).getCanvas(
         (await video.getFirstTimestamp()) +
           ((d.cuts?.[0]?.start || 0) + 0.5) / fps,
@@ -1201,34 +1224,50 @@ export async function preview(visual, d) {
       picture = frame?.canvas
     } else picture = await createImageBitmap(visual.blob)
     if (!picture) throw Error('无法读取首帧')
+    if (scene) {
+      const own = picture
+      if (!input) await scene.start(own, () => [{ canvas: own }])
+      picture = await scene.compose(own) // as large as the film
+      own.close?.()
+    }
     const scale = Math.min(w / picture.width, h / picture.height),
       pw = scale * picture.width,
       ph = scale * picture.height
     ctx.fillStyle = '#171522'
     ctx.fillRect(0, 0, w, h)
     ctx.drawImage(picture, (w - pw) / 2, (h - ph) / 2, pw, ph)
-    ctx.font = 'bold 56px sans-serif'
-    ctx.textAlign = 'center'
-    ctx.lineJoin = 'round'
-    ctx.lineWidth = 10
-    ctx.strokeStyle = '#090914'
-    makeCaptions(
-      d.script.trim(),
-      ctx,
-      w,
-      +d.seconds,
-      null,
-      d.font,
-      d.place,
-      segments(d.cuts, d.script.trim(), Math.round(+d.seconds * fps), d.font),
-      visual,
-    )(0)
-    return canvas
+    return { canvas, picture: { width: picture.width, height: picture.height }, marked: await (input ? markedMovie(input) : markedPNG(visual.blob)) }
   } finally {
     input?.dispose()
     picture?.close?.()
   }
 }
+// d holds the settings of a draft, as audio the record of the sound that is chosen, and as scene the room.
+export async function preview(visual, d, first) {
+  const { canvas, picture, marked } = first || await opening(visual, d), { width, height } = canvas
+  const ctx = canvas.getContext('2d')
+  if (d.font !== 'off' || looked(d)) { // otherwise nothing is written, and the text need not fit the cuts
+    const script = d.script.trim(), cuts = segments(d.cuts, script, Math.round(+d.seconds * fps), d.font)
+    ctx.font = 'bold 56px sans-serif'
+    ctx.textAlign = 'center'
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = 10
+    ctx.strokeStyle = '#090914'
+    makeCaptions(script, ctx, width, +d.seconds, null, plainly(d.font), d.place, cuts, visual)(0)
+    if (looked(d)) (await dressed(ctx, { ...d, script, cuts, visual, seconds: +d.seconds }))(0, picture, true)
+  }
+  const more = d.ai || visual.design || marked || d.audio?.synthetic
+  if (more || d.scene) drawMark(ctx, width, height, markWords(visual, d.audio, d.scene, more))
+  return canvas
+}
+// The looks and the title are drawn by look.js. A film without them never loads it.
+const looked = ({ font, title }) => !!title?.trim() || (!!font && !['white', 'yellow', 'panel', 'off'].includes(font))
+const plainly = (font) => looked({ font }) ? 'off' : font
+const dressed = async (ctx, film) => (await import('./look.js')).dress(ctx, film)
+// The words in the corner name what AI has made: the picture, the room, the voice or the text.
+const markWords = (visual, audio, scene, more) => visual.design
+  ? audio?.synthetic || (audio === visual && visual.talk) || scene ? 'AI 生成合成' : 'AI 生成画面'
+  : scene ? more ? 'AI 生成合成' : 'AI 合成背景' : audio?.synthetic ? 'AI 合成配音' : '文案由 AI 生成'
 
 // Weight subtitle boundaries by voiced 20 ms windows. This is an estimate, not speech recognition.
 function captions(text, ctx, width, seconds, sound, font, place) {
@@ -1273,7 +1312,7 @@ function captions(text, ctx, width, seconds, sound, font, place) {
     page.forEach((s, i) => {
       const y =
         ctx.canvas.height *
-          (place === 'high' ? 0.24 : place === 'middle' ? 0.54 : place === 'chest' ? 0.63 : 0.82) -
+          (place === 'high' ? 0.24 : place === 'middle' ? 0.54 : place === 'chest' ? 0.63 : place === 'auto' ? (width > ctx.canvas.height ? 0.92 : 0.745) : 0.82) -
         (page.length - i - 1) * 75
       if (font === 'panel') {
         ctx.fillStyle = '#111018cb'
@@ -1304,6 +1343,11 @@ export async function render({
   cuts,
   signal,
   update,
+  scene, // a room behind the person, from cutout.js
+  title,
+  titleTime,
+  tune, // music, as music.js takes it
+  listen, // only the sound is wanted
 }) {
   signal.throwIfAborted()
   const count = Math.round(seconds * fps)
@@ -1312,7 +1356,9 @@ export async function render({
     throw Error('成片时长应为 1 至 60 秒。')
   // Imported cut durations are rounded to four decimal places in the editor.
   seconds = count / fps
-  generated ||= !!audio?.synthetic
+  // Whether the new background is all that AI has made.
+  const roomOnly = scene && !generated && !audio?.synthetic
+  generated ||= !!audio?.synthetic || !!scene
   const width = portrait ? 1080 : 1920,
     height = portrait ? 1920 : 1080
   const avc = { bitrate: videoRate }
@@ -1381,14 +1427,9 @@ export async function render({
       // at each of its own times, some of them twice, and says so.
       const { averagePacketRate: rate } = await track.computePacketStats(180)
       if (!visual.design && rate < 29.5) native = ' · 原片 ' + +rate.toFixed(1) + ' fps'
-      const times = timeline
-        ? timeline.flatMap((c) =>
-            Array.from(
-              { length: c.end - c.start },
-              (_, i) => origin + (c.start + i + 0.5) / fps,
-            ),
-          )
-        : Array.from({ length: count }, (_, i) => origin + (i + 0.5) / fps)
+      const times = moments(timeline, count, origin)
+      if (scene) await prepare(scene, track, times)
+      signal.throwIfAborted()
       frames = new CanvasSink(track, { poolSize: 3 }).canvasesAtTimestamps(
         times,
       )
@@ -1396,6 +1437,7 @@ export async function render({
       if (await markedPNG(visual.blob, signal) || visual.design) generated = true
       signal.throwIfAborted()
       still = await createImageBitmap(visual.blob)
+      await scene?.start(still, () => [{ canvas: still }])
     }
     signal.throwIfAborted()
     let recording
@@ -1406,7 +1448,7 @@ export async function render({
       recording = await soundRange(source, signal, audio.blob)
     }
     signal.throwIfAborted()
-    const sound =
+    const speech =
       timeline && audio === visual
         ? await cutAudio(movie, origin, timeline, count, signal)
         : audio?.synthetic
@@ -1425,7 +1467,8 @@ export async function render({
     signal.throwIfAborted()
     const tag = generated ? provenance() : undefined
     let master = null
-    if (audio && !sound) throw Error('无法取得所选音轨，未保存。')
+    if (audio && !speech) throw Error('无法取得所选音轨，未保存。')
+    const sound = tune ? await (await import('./music.js')).mix({ ...tune, speech, seconds, signal }) : speech
     if (sound) {
       const { sampleRate, numberOfChannels, length } = sound
       checkMix(length, sampleRate, numberOfChannels)
@@ -1441,18 +1484,22 @@ export async function render({
       await verifyMasterTag(master, length * numberOfChannels * 4, tag)
       signal.throwIfAborted()
     }
+    if (listen) return { master }
+    // Another voice has other times. Without one the subtitles go with the lips.
+    const lips = audio && audio !== visual ? { talk: visual.talk, pose: visual.pose, created: visual.created } : visual
     const drawText = makeCaptions(
       script,
       ctx,
       width,
       seconds,
-      sound,
-      font,
+      speech,
+      plainly(font),
       place,
       timeline,
-      // Another voice has other times. Without one the subtitles go with the lips.
-      audio && audio !== visual ? { talk: visual.talk, pose: visual.pose, created: visual.created } : visual,
+      lips,
     )
+    const dress = looked({ font, title }) && await dressed(ctx, { font, title, titleTime, place, script, cuts: timeline, visual: lips, seconds, sound: speech })
+    signal.throwIfAborted()
     output = new Output({
       format: new Mp4OutputFormat(generated ? { metadataFormat: 'mdta' } : {}),
       target: new BufferTarget(),
@@ -1471,11 +1518,23 @@ export async function render({
     signal.throwIfAborted()
     await output.start()
     signal.throwIfAborted()
+    // A scene puts the next picture together while the present one is encoded.
+    const fixed = scene && still ? await scene.compose(still) : still
+    const take = async () => {
+      const picture = fixed || (await frames.next()).value?.canvas
+      return scene && !fixed && picture ? scene.compose(picture) : picture
+    }
+    const ahead = () => {
+      const next = take()
+      next.catch(() => {}) // said when it is its turn
+      return next
+    }
     // Both tracks must advance together to respect muxer backpressure.
     async function writeVideo() {
+      let coming = scene && ahead()
       for (let i = 0; i < count; i++) {
         signal.throwIfAborted()
-        const picture = still || (await frames.next()).value?.canvas
+        const picture = await (coming || take())
         signal.throwIfAborted()
         if (!picture) throw Error('解码失败，请检查视频文件是否完整')
         const scale = Math.min(width / picture.width, height / picture.height)
@@ -1484,11 +1543,11 @@ export async function render({
         ctx.fillStyle = '#171522'
         ctx.fillRect(0, 0, width, height)
         ctx.drawImage(picture, (width - w) / 2, (height - h) / 2, w, h)
+        coming = scene && i + 1 < count && ahead()
         ctx.fillStyle = 'white'
         drawText(i / fps)
-        if (generated) drawMark(ctx, width, height, visual.design
-          ? audio?.synthetic || (audio === visual && visual.talk) ? 'AI 生成合成' : 'AI 生成画面'
-          : audio?.synthetic ? 'AI 合成配音' : '文案由 AI 生成')
+        if (dress) dress(i / fps, picture)
+        if (generated) drawMark(ctx, width, height, markWords(visual, audio, scene, !roomOnly))
         await vid.add(i / fps, 1 / fps)
         signal.throwIfAborted()
         update((i + 1) / count)

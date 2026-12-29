@@ -483,7 +483,9 @@ async function recognitionPCM(sound, signal) {
   return new Uint8Array(pcm.buffer)
 }
 
-async function transcription(sound, signal) {
+// own is given where this browser recognises the speech itself. It is told how much of what that
+// needs has been loaded.
+async function transcription(sound, signal, own) {
   signal.throwIfAborted()
   const job = new AbortController()
   const stop = () => job.abort()
@@ -492,7 +494,7 @@ async function transcription(sound, signal) {
   try {
     const pcm = await recognitionPCM(sound, job.signal)
     job.signal.throwIfAborted()
-    if (globalThis.location?.origin === 'http://127.0.0.1:18299' || globalThis.artipRemote === true) {
+    if (!own && (globalThis.location?.origin === 'http://127.0.0.1:18299' || globalThis.artipRemote === true)) {
       const response = await fetch('/artip/api/transcript', {
         method: 'POST', mode: 'same-origin', redirect: 'error', credentials: 'omit',
         signal: job.signal, body: pcm,
@@ -503,6 +505,7 @@ async function transcription(sound, signal) {
       job.signal.throwIfAborted()
       return result
     }
+    if (!window.ArtIPSpeech) return await (await import('/artip/hear.js')).hear(pcm, job.signal, own)
     const bytes = await infer('', 1, pcm, job.signal)
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
   } finally {
@@ -510,8 +513,8 @@ async function transcription(sound, signal) {
     window.removeEventListener('pagehide', stop)
   }
 }
-export async function recognize(sound, signal) {
-  return timedRows(await transcription(sound, signal), sound.duration)
+export async function recognize(sound, signal, own) {
+  return timedRows(await transcription(sound, signal, own), sound.duration)
 }
 // Compare the entire generated voice, including any extra lead-in or tail.
 // A recognizer mismatch is a reason to listen, never an automatic correction.

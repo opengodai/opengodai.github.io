@@ -1,5 +1,6 @@
 // Pictures and clips by the AI service that a visitor has connected with a key of their own.
-import { services, model, prices, draw, startFilm, filmState, fetchFilm } from './services.js'
+// The owner's Mac draws pictures in the same sheet, with the key that it keeps.
+import { services, model, prices, dataURL, draw, startFilm, filmState, fetchFilm } from './services.js'
 
 export const yuan = (n) => n ? '约 ' + (n < 1 ? n.toFixed(2) : n.toFixed(1)) + ' 元' : '免费'
 // The models paint the faces and streets of Europe when nobody tells them where they are.
@@ -17,33 +18,59 @@ function choice(kit, none) {
   const images = kit.assets('image'), field = options(kit, [[none, ''], ...images.map((x) => [x.name, x.id])])
   return { field, get picture() { return images.find((x) => x.id === field.value)?.blob } }
 }
+// A picture to go by is sent no larger than a model reads it.
+async function smaller(blob, side = 2048) {
+  const bitmap = await createImageBitmap(blob), scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height)), canvas = document.createElement('canvas')
+  canvas.width = Math.round(bitmap.width * scale)
+  canvas.height = Math.round(bitmap.height * scale)
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+  bitmap.close()
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .93))
+}
+const onMac = (kit) => ({
+  name: kit.agnes.model, cost: 0, terms: 'Agnes AI', make: kit.agnes.model,
+  async paint({ words, pictures: [picture], shape, signal }) {
+    const res = await fetch('/artip/api/images/draw', { method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
+      headers: { 'Content-Type': 'application/json', 'X-ArtIP-Consent': 'agnes-picture-v1', ...kit.agnes.headers },
+      body: JSON.stringify({ prompt: words, shape, ...(picture ? { picture: (await dataURL(picture)).split(',')[1] } : {}) }) })
+      .catch(() => { signal.throwIfAborted(); throw Error('生图连接中断，请稍后再试。') })
+    if (!res.ok) throw Error((await res.json().catch(() => ({}))).error || '生图失败，请稍后再试。')
+    return res.blob()
+  },
+})
+const byKey = (conn) => ({
+  name: services[conn.service].name, cost: prices[conn.service].picture, terms: services[conn.service].name, make: model(conn.service, 'picture'),
+  paint: ({ words, ...wish }) => draw(conn, { words: inChina(words), ...wish }),
+})
 export const open = (kit, conn, kind) => ({ picture: pictureSheet, film: filmSheet })[kind](kit, conn)
 
 function pictureSheet(kit, conn) {
-  const { el, button, show, body } = kit, { name } = services[conn.service], cost = prices[conn.service].picture
+  const { el, button, show, body } = kit, by = conn ? byKey(conn) : onMac(kit), { name, cost, terms } = by
   const words = Object.assign(el('textarea'), { maxLength: 1000, rows: 4, placeholder: '例如，一位三十岁左右的女老师站在明亮的教室里，白衬衫，微笑看着镜头' })
   const shape = options(kit, [...shapes, ['方形 1∶1', '1:1']]), from = choice(kit, '不用，直接生成'), status = el('p', 'tip'), control = new AbortController()
   status.setAttribute('role', 'status')
   from.field.onchange = () => { words.placeholder = from.field.value ? '例如，保持人物的脸和发型不变，换成深蓝色西装，背景换成茶室' : '例如，一位三十岁左右的女老师站在明亮的教室里，白衬衫，微笑看着镜头' }
+  const grant = !conn && kit.consent('我同意将描述和选中的图片发送给 Agnes AI 生成图片。', 'picture-Agnes AI')
   const make = button('生成图片（' + yuan(cost) + '）', async () => {
-    const text = words.value.trim(), fields = [words, shape, from.field]
+    const text = words.value.trim(), fields = [words, shape, from.field, ...(grant ? [grant.box] : [])]
     if (!text || kit.severe(text)) throw Error('请填写安全的图片描述。')
+    if (grant && !grant.box.checked) throw Error('请先同意把描述发送给 Agnes AI。')
     body.querySelector('.error')?.remove()
     for (const field of fields) field.disabled = true
     status.textContent = '正在生成，通常要半分钟到两分钟。关闭窗口就不再等待，已经发出的请求可能仍会计费。'
     try {
-      const blob = await draw(conn, { words: inChina(text), pictures: from.picture ? [from.picture] : [], shape: shape.value, signal: control.signal })
+      const blob = await by.paint({ words: text, pictures: from.picture ? [await smaller(from.picture)] : [], shape: shape.value, signal: control.signal })
       if (key !== kit.token) return
-      kit.add('image', new File([blob], 'AI生成-' + model(conn.service, 'picture') + '-' + Date.now() + '.png', { type: 'image/png' }), null,
+      kit.add('image', new File([blob], 'AI生成-' + by.make + '-' + Date.now() + '.png', { type: 'image/png' }), null,
         { note: 'AI 生成的图片，不是真实拍摄。保存时写入生成标识，用它导出的成片会带可见标识。' })
     } finally {
       for (const field of fields) field.disabled = false
       status.textContent = ''
     }
   }, 'primary')
-  const key = show('AI 生成形象', el('p', 'model', name), el('label', '', '描述', words),
+  const key = show('AI 生成形象', ...(conn ? [] : [button('静态造型设计 · 从角色原片选帧', kit.agnes.scene)]), el('p', 'model', name), el('label', '', '描述', words),
     el('div', 'split', el('label', '', '画幅', shape), el('label', '', '照着这张图改', from.field)),
-    el('p', 'meta', '描述' + (cost ? '和选中的图片会发给' + name + '，费用计入你自己的账户，有免费额度时先用免费额度。' : '和选中的图片会发给' + name + '，内容可能用于改进它的产品和模型。')), status, make)
+    el('p', 'meta', '描述' + (cost ? '和选中的图片会发给' + terms + '，费用计入你自己的账户，有免费额度时先用免费额度。' : '和选中的图片会发给' + terms + '，内容可能用于改进它的产品和模型。')), ...(grant ? [grant.node] : []), status, make)
   kit.cleanup = () => control.abort()
   words.focus()
 }

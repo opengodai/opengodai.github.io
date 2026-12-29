@@ -180,19 +180,52 @@ h2 {
     radial-gradient(ellipse at 90% 25%, #6045b4, transparent 62%),
     linear-gradient(135deg, #201d36, #39305d);
 }
-#cover > svg,
 #cover > img {
   position: absolute;
   z-index: -2;
   right: -5px;
   top: 0;
   height: 100%;
-  width: 54%;
-  object-fit: cover;
-}
-#cover > img {
   width: 62%;
+  object-fit: cover;
   object-position: 50% 25%;
+  mask-image: linear-gradient(90deg, transparent, #000 45%);
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 45%);
+}
+#cover .mark {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: #15131bb8;
+  color: white;
+  font-size: 12px;
+}
+#cover .plain {
+  display: flex;
+  min-height: 36px;
+  margin: 6px 0 -12px;
+  color: #e0deed;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.step {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  padding: 10px 0;
+}
+.step img {
+  flex: none;
+  margin: 0;
+  width: 66px;
+  height: 86px;
+  object-fit: cover;
+  border-radius: 12px;
+}
+.step p {
+  margin: 3px 0 0;
 }
 #cover:has(img)::before {
   content: '';
@@ -376,6 +409,74 @@ textarea {
   grid-column: 2;
   margin-top: 7px;
 }
+/* What another video has taught: a tick, a name and the words, which take the room they need. */
+.learned {
+  scroll-margin-top: 62px;
+}
+#sheetBody .learned label {
+  grid-template-columns: 20px 30px minmax(0, 1fr);
+  gap: 8px;
+}
+#sheetBody .learned textarea {
+  field-sizing: content;
+  min-height: 46px;
+  margin: 0;
+  resize: none;
+}
+#sheetBody .learned select {
+  padding-inline: 8px 2px;
+}
+#sheetBody .learned .split label {
+  margin-bottom: 10px;
+}
+.shots {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  align-items: start;
+  margin-top: 6px;
+}
+.shots > div {
+  position: relative;
+}
+#sheetBody .shots img {
+  display: block;
+  margin: 0;
+  border-radius: 11px;
+}
+#sheetBody .shots .away {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-height: 0;
+  padding: 6px;
+}
+.away svg {
+  width: 24px;
+  height: 24px;
+  padding: 5px;
+  color: white;
+  background: #1b1b25a8;
+  border-radius: 50%;
+}
+.player {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  margin: 8px auto;
+  border: 0;
+  border-radius: 14px;
+  background: #16151e;
+}
+.player.tall {
+  max-width: 400px;
+  aspect-ratio: 9 / 16;
+}
+/* The size that 抖音 draws its player in, whatever room it gets. */
+.player.phone {
+  max-width: 324px;
+  height: 720px;
+}
 .rail {
   display: flex;
   gap: 10px;
@@ -402,7 +503,8 @@ textarea {
   color: var(--violet);
   border-color: #b4a0ff;
 }
-#portraitList button.pic {
+#portraitList button.pic,
+#backdrop button.pic {
   padding: 3px;
   border-radius: 16px;
   border-width: 2px;
@@ -424,6 +526,66 @@ textarea {
   border-radius: 50%;
   width: 22px;
   height: 22px;
+}
+.picks {
+  margin: 14px 0;
+}
+.picks .rail {
+  margin: 7px 0 0;
+}
+#sheetBody .rail button.look {
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 5px;
+  width: 92px;
+  padding: 4px 4px 8px;
+  border-radius: 16px;
+  border-width: 2px;
+  font-size: 13px;
+}
+.look img {
+  margin: 0;
+  width: 80px;
+  height: 104px;
+  object-fit: cover;
+  border-radius: 11px;
+  background: #efebff;
+}
+.look span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.look span:only-child {
+  margin: auto;
+  white-space: normal;
+}
+.panel {
+  background: #f6f3ff;
+  border-radius: 16px;
+  padding: 13px;
+  margin: 7px 0 12px;
+}
+.more summary {
+  font-weight: 600;
+  padding: 10px 0;
+  cursor: pointer;
+}
+/* The button of a long sheet stays in reach, down to the lower edge of the sheet. */
+.do {
+  --edge: calc(24px + env(safe-area-inset-bottom));
+  position: sticky;
+  bottom: calc(-1 * var(--edge));
+  z-index: 2;
+  background: white;
+  padding: 1px 0 var(--edge);
+}
+.do .tip {
+  padding: 9px 3px 0;
+}
+.do .tip:empty {
+  display: none;
 }
 .split {
   display: grid;
@@ -746,6 +908,54 @@ pre {
 #portraitList .video {
   padding: 0 12px;
   white-space: normal;
+}
+/* The rooms of the card 换背景 stand in a row like the pictures above. */
+#backdrop button.pic {
+  display: grid;
+  gap: 3px;
+  justify-items: center;
+}
+#backdrop .pic small {
+  font-size: 12px;
+  color: inherit;
+}
+#backdrop .pic i {
+  display: grid;
+  place-items: center;
+  width: 75px;
+  height: 88px;
+  border-radius: 11px;
+  background: var(--light);
+}
+#backdrop .pic svg {
+  width: 26px;
+  height: 26px;
+}
+#backdrop .pic[aria-pressed='true']::after {
+  bottom: 32px;
+}
+#backdrop .rail label {
+  position: relative;
+  flex: none;
+  align-self: center;
+  overflow: hidden;
+  margin: 0;
+}
+#backdrop input[type='file'] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+#backdrop canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 58dvh;
+  margin: 4px auto 9px;
+  border-radius: 14px;
+}
+#backdrop progress {
+  width: 100%;
+  accent-color: var(--violet);
 }
 #cover p {
   max-width: 54%;
@@ -1312,6 +1522,9 @@ html {
   gap: 9px;
   margin: 10px 0 4px;
 }
+.voiceActions:has(> #speech[hidden]) {
+  grid-template-columns: 1fr;
+}
 .voiceActions button {
   display: flex;
   align-items: center;
@@ -1528,5 +1741,176 @@ html {
   width: 100%;
   height: 88px;
   object-fit: contain;
+  border-radius: 8px;
+}
+/* The picture and the looks stay in view while title and music are chosen below them, and while
+   a keyboard covers the lower half of a phone. */
+.finish {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  margin: -17px -17px 10px;
+  padding: 14px 17px 2px;
+  border-radius: 21px 21px 0 0;
+  background: #fff;
+}
+.shown {
+  display: grid;
+  grid-template-columns: auto minmax(96px, 1fr);
+  gap: 14px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+#shown {
+  height: 38dvh;
+  aspect-ratio: 9 / 16;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #171522;
+  color: #c9c7d6;
+  font-size: 13px;
+  text-align: center;
+}
+#shown:not(:has(canvas)) {
+  display: grid;
+  place-items: center;
+  padding: 10px;
+}
+#shown canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.shown:has(#shown.wide) {
+  grid-template-columns: 1fr;
+}
+#shown.wide {
+  height: auto;
+  max-height: 32dvh;
+  aspect-ratio: 16 / 9;
+  margin: auto;
+}
+#shown.wide + div {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 12px;
+  align-items: center;
+}
+.shown .consent {
+  padding: 4px 0;
+}
+.shown .accent {
+  padding: 0;
+  text-align: left;
+}
+/* While somebody types on a phone, the picture alone stays above the field. */
+@media (pointer: coarse) {
+  .finish:has(~ label #title:focus) #looks,
+  .finish:has(~ label #title:focus) #shown + div {
+    display: none;
+  }
+  .finish:has(~ label #title:focus) #shown {
+    height: 34dvh;
+    margin: auto;
+  }
+  .finish:has(~ label #title:focus) .shown {
+    grid-template-columns: 1fr;
+  }
+  .finish ~ label #title:focus {
+    scroll-margin-top: calc(34dvh + 60px);
+  }
+}
+#looks,
+.looks {
+  position: relative;
+  gap: 7px;
+  margin: 0 -17px;
+  padding: 2px 17px 8px;
+}
+#looks button,
+#sheetBody .looks button {
+  flex-direction: column;
+  gap: 3px;
+  min-height: 0;
+  padding: 3px 3px 5px;
+  border-width: 2px;
+  border-radius: 14px;
+  color: var(--mute);
+  font-size: 12px;
+}
+#looks button[aria-pressed='true'],
+.looks button[aria-pressed='true'] {
+  color: var(--violet);
+}
+#looks canvas,
+.looks canvas {
+  width: 100px;
+  height: 60px;
+  border-radius: 10px;
+}
+#titleTime {
+  width: auto;
+  margin: 0;
+}
+#musicAdd label {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  margin: 0;
+  cursor: pointer;
+  font-weight: 600;
+}
+#musicAdd input {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+#musicTry + .meta {
+  margin-top: 10px;
+}
+/* Grey areas over a film that is played or shown large. */
+#sheetBody .framed {
+  position: relative;
+}
+#sheetBody .framed > * {
+  display: block;
+  margin: 0 auto;
+}
+#sheetBody .framed .covers {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: contain;
+  border-radius: 0;
+  pointer-events: none;
+}
+@media (max-height: 480px) and (orientation: landscape) {
+  .finish {
+    position: static;
+  }
+}
+/* The cover of a film, and the pictures to choose it from. */
+.cover {
+  display: block;
+  max-width: 100%;
+  max-height: 44dvh;
+  margin: 0 auto 10px;
+  border-radius: 14px;
+  background: #171522;
+}
+#sheetBody .rail:not(.looks) > button:has(> canvas) {
+  padding: 3px;
+  border-width: 2px;
+  border-radius: 12px;
+}
+#sheetBody .rail:not(.looks) > button > canvas {
+  height: 84px;
   border-radius: 8px;
 }

@@ -254,9 +254,9 @@ export const dropVoice = (conn, id, signal) =>
 
 // Speaks a text. Returns the sound, the address where the service keeps it for a day, and when
 // each word is heard.
-export async function speak(conn, { voice, text, mood = '', signal }) {
+export async function speak(conn, { voice, text, mood = '', rate = 1, signal }) {
   const list = await patient(() => call(conn, conn.root + '/api/v1/services/audio/tts/SpeechSynthesizer', { signal, seconds: 180, read: 'events', headers: { 'X-DashScope-SSE': 'enable' }, body: {
-    model: models.bailian.voice, input: { text, voice, format: 'mp3', sample_rate: 48000, language_hints: ['zh'], word_timestamp_enabled: true, enable_aigc_tag: true, ...(mood ? { instruction: mood } : {}) },
+    model: models.bailian.voice, input: { text, voice, format: 'mp3', sample_rate: 48000, language_hints: ['zh'], word_timestamp_enabled: true, enable_aigc_tag: true, ...(mood ? { instruction: mood } : {}), ...(rate !== 1 ? { rate } : {}) },
   } }), signal)
   const parts = [], words = new Map() // the list of words comes again with every event
   let url = ''

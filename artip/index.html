@@ -9,7 +9,7 @@
     <meta name="theme-color" content="#f8f8fb" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; connect-src 'self' blob: https://gist.githubusercontent.com https://*.trycloudflare.com https://*.aliyuncs.com https://api.agnes-ai.cn https://apihub.agnes-ai.cn https://apihub.agnes-ai.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob: https://gist.githubusercontent.com https://*.trycloudflare.com https://*.aliyuncs.com https://api.agnes-ai.cn https://apihub.agnes-ai.cn https://apihub.agnes-ai.com https://www.youtube.com https://i.ytimg.com; frame-src https://www.youtube-nocookie.com https://www.tiktok.com https://open.douyin.com https://player.bilibili.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
     />
     <meta name="referrer" content="no-referrer" />
     <title>ArtIP · 本机视频创作</title>
@@ -38,118 +38,14 @@
         </div>
         <div id="roles" class="rail"></div>
         <div id="cover">
-          <svg viewBox="0 0 210 230" aria-hidden="true">
-            <defs>
-              <linearGradient id="night" x1="0" y1="0" x2="1" y2="1">
-                <stop stop-color="#f1eaff" />
-                <stop offset=".57" stop-color="#ad91ff" />
-                <stop offset="1" stop-color="#7659db" />
-              </linearGradient>
-              <linearGradient id="glass" x1=".3" y1="0" x2=".6" y2="1">
-                <stop stop-color="#fafaff" />
-                <stop offset="1" stop-color="#aea0ff" />
-              </linearGradient>
-            </defs>
-            <g transform="rotate(13 115 115)">
-              <rect
-                x="57"
-                y="24"
-                width="132"
-                height="173"
-                rx="25"
-                fill="#7053df"
-                stroke="#d1bcff"
-              />
-              <rect
-                x="43"
-                y="39"
-                width="132"
-                height="173"
-                rx="25"
-                fill="url(#night)"
-                stroke="white"
-              />
-            </g>
-            <g transform="rotate(-8 112 122)">
-              <rect
-                x="33"
-                y="41"
-                width="126"
-                height="165"
-                rx="24"
-                fill="#201c37"
-                stroke="#ede7ff"
-                stroke-width="2"
-              />
-              <path
-                d="M45 179Q44 145 72 139L117 137Q146 141 147 180V186Q147 195 135 195H57Q45 195 45 179"
-                fill="url(#night)"
-              />
-              <path d="M76 142V120H113V142Q96 165 76 142" fill="url(#glass)" />
-              <rect
-                x="61"
-                y="64"
-                width="67"
-                height="72"
-                rx="31"
-                fill="url(#glass)"
-              />
-              <path
-                d="M59 105Q50 55 90 56Q138 49 133 111L123 98Q118 86 117 74Q98 98 59 105"
-                fill="#ac8eff"
-              />
-              <rect
-                x="77"
-                y="101"
-                width="5"
-                height="11"
-                rx="2.5"
-                fill="#2b2341"
-              />
-              <rect
-                x="106"
-                y="101"
-                width="5"
-                height="11"
-                rx="2.5"
-                fill="#2b2341"
-              />
-              <path
-                d="M88 120Q94 125 101 120"
-                stroke="#2b2341"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                fill="none"
-              />
-              <circle cx="44" cy="49" r="17" fill="#cbff68" />
-              <path
-                d="M44 40Q45 48 53 49Q45 50 44 58Q43 50 35 49Q43 48 44 40"
-                fill="#1d1834"
-              />
-            </g>
-            <g transform="rotate(6 146 172)">
-              <rect
-                x="98"
-                y="149"
-                width="100"
-                height="46"
-                rx="23"
-                fill="#ceff70"
-              />
-              <path
-                d="M117 170v5m7-10v15m7-21v26m7-20v14m7-11v8m7-15v22m7-26v30m7-23v16m7-13v9m7-6v4"
-                stroke="#24212f"
-                stroke-width="3"
-                stroke-linecap="round"
-              />
-            </g>
-          </svg>
           <div>
-            <b id="coverTitle">创建你的<br />IP 角色</b>
-            <p id="coverText">用照片、声音和视频<br />建立专属素材库</p>
+            <b id="coverTitle">让人物<br />说出新台词</b>
+            <p id="coverText">从一段视频提取形象和声音，换场景、换衣服</p>
             <button class="lime" id="start">
-              创建 IP <i data-icon="arrow"></i>
+              让人物说话 <i data-icon="arrow"></i>
             </button>
+            <button class="plain" id="lesson">看示例和教程</button>
+            <small class="mark" id="sample" hidden>AI 生成</small>
           </div>
         </div>
         <div class="heading">
@@ -214,7 +110,7 @@
               ><span>灵感成稿<small>DeepSeek 创作</small></span>
             </button>
           </div>
-          <div id="localVoice" class="voiceActions" hidden>
+          <div id="localVoice" class="voiceActions">
             <button id="transcribe">
               <i data-icon="video"></i
               ><span>提取文案<small>原片转字幕</small></span></button
@@ -299,6 +195,7 @@
           </p>
         </div>
         <div class="stage" id="stage2" hidden>
+          <div class="card" id="backdrop" hidden></div>
           <div class="card">
             <div class="line">
               <b>导演提示</b
@@ -318,7 +215,7 @@
             <div class="line">
               <b>拍摄参考</b
               ><button id="link" class="accent">
-                <i data-icon="link"></i>提取分享文案提示
+                <i data-icon="link"></i>参考视频风格
               </button>
             </div>
             <select id="reference" aria-label="参考视频"></select>
@@ -393,28 +290,74 @@
           </div>
         </div>
         <div class="stage" id="stage3" hidden>
-          <div id="recap" class="card"></div>
           <div class="card">
-            <b>字幕与包装</b>
-            <div class="split">
-              <label
-                >字幕样式<select id="font">
-                  <option value="white">白字描边</option>
-                  <option value="yellow">明黄强调</option>
-                  <option value="panel">深色底板</option>
-                  <option value="off">关闭字幕</option>
-                </select></label
-              >
-              <label
-                >字幕位置<select id="place">
-                  <option value="low">下方</option>
-                  <option value="middle">居中</option>
-                  <option value="high">上方</option>
-                </select></label
-              >
+            <div class="finish">
+              <div class="shown">
+                <div id="shown" role="img" aria-label="成片第一帧的效果"></div>
+                <div>
+                  <label
+                    >字幕位置<select id="place">
+                      <option value="auto">推荐</option>
+                      <option value="low">下方</option>
+                      <option value="middle">居中</option>
+                      <option value="high">上方</option>
+                    </select></label
+                  >
+                  <label class="consent"
+                    ><input type="checkbox" id="covered" />显示平台按钮会挡住的地方</label
+                  >
+                  <button class="accent" id="captionPreview">预览字幕样式</button>
+                </div>
+              </div>
+              <div id="looks" class="rail" role="group" aria-label="字幕样式"></div>
             </div>
-            <button class="accent" id="captionPreview">预览字幕样式</button>
+            <p id="shownNote" class="riskNote" role="status" hidden></p>
+            <select id="font" hidden>
+              <option value="clean">简洁白字</option>
+              <option value="pop">重点变黄</option>
+              <option value="sing">逐字点亮</option>
+              <option value="paper">白底黑字</option>
+              <option value="glass">深色底条</option>
+              <option value="marker">荧光笔</option>
+              <option value="sticker">贴纸描边</option>
+              <option value="sale">促销大字</option>
+              <option value="slant">动感斜体</option>
+              <option value="gala">喜庆红金</option>
+              <option value="white" data-old>白字描边</option>
+              <option value="yellow" data-old>明黄强调</option>
+              <option value="panel" data-old>深色底板</option>
+              <option value="off">关闭字幕</option>
+            </select>
+            <label
+              >标题<input
+                id="title"
+                maxlength="24"
+                placeholder="用一句话说清这条视频，可以不填"
+            /></label>
+            <div class="line">
+              <button class="accent" id="titleFrom">用文案第一句</button
+              ><select id="titleTime" aria-label="标题显示多久">
+                <option value="all">全程显示</option>
+                <option value="start">只在前 3 秒</option>
+              </select>
+            </div>
           </div>
+          <div class="card">
+            <div class="line"><b>配乐</b><span id="musicAdd"></span></div>
+            <div class="split">
+              <select id="music" aria-label="配乐"></select
+              ><select id="loudness" aria-label="配乐音量">
+                <option value="low">轻</option>
+                <option value="mid">中</option>
+                <option value="high">响</option>
+              </select>
+            </div>
+            <div id="musicTry"></div>
+            <p class="meta">
+              请只用你有权使用的音乐，平台曲库里的音乐请在发布时添加。
+            </p>
+          </div>
+          <div id="recap" class="card"></div>
 
           <div class="card">
             <div class="line"><b>输出设置</b><small>MP4</small></div>
@@ -502,6 +445,9 @@
           </button>
           <button id="service">
             <i data-icon="link"></i>AI 服务<i data-icon="next"></i>
+          </button>
+          <button id="help">
+            <i data-icon="works"></i>新手教程<i data-icon="next"></i>
           </button>
           <button id="connect">
             <i data-icon="spark"></i>创作工具与隐私<i

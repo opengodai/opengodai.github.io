@@ -6,7 +6,7 @@ import { services, check, voices, dropVoice } from './services.js'
 const place = 'artip-service'
 const facts = {
   bailian: {
-    does: 'AI 口播、写文案、生成和修改图片、生成视频',
+    does: 'AI 口播、写文案、生成和修改图片、生成视频、分析视频风格',
     cost: '写文案、图片、配音有新用户免费额度。视频没有免费额度，约 0.6 元一秒，一条 10 秒的口播约 6 元。',
     need: '需要阿里云账号，并完成实名认证。',
     steps: [
@@ -16,7 +16,7 @@ const facts = {
     ],
   },
   agnes: {
-    does: '写文案、生成和修改图片、生成视频。不能做 AI 口播',
+    does: '写文案、生成和修改图片、生成视频、分析视频风格。不能做 AI 口播',
     cost: '现在免费。视频的免费队列经常是满的。免费服务的内容可能用于改进它的产品和模型。',
     need: '需要邮箱注册，国内站要实名认证。',
     steps: [
