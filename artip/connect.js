@@ -34,10 +34,12 @@ export function forget() {
   sessionStorage.removeItem(place)
 }
 
-// need is the work that somebody wanted to start. then goes on with it.
-export function open(kit, { now, need = '', then, changed }) {
+// need is the work that somebody wanted to start. then goes on with it. leave takes away the
+// connection to the person's own Mac, where the page has one.
+export function open(kit, { now, need = '', then, changed, leave }) {
   const { el, button, show, body, toast } = kit
   const outside = (text, address) => Object.assign(el('a', 'accent', text), { href: address, target: '_blank', rel: 'noopener noreferrer' })
+  const mac = () => leave ? [el('p', 'meta', '这个浏览器连着你自己的 Mac，AI 功能先用它。断开后想再连上，用专属链接再打开一次。'), button('断开这台 Mac', leave, 'danger')] : []
   if (now) return show('AI 服务',
     el('p', 'model', '已连接 ' + services[now.service].name),
     el('p', 'meta', '密钥 ' + now.key.slice(0, 5) + '…' + now.key.slice(-4) + '，只保存在这个浏览器里。可以用来：' + facts[now.service].does + '。' + facts[now.service].cost),
@@ -47,20 +49,25 @@ export function open(kit, { now, need = '', then, changed }) {
       changed(null)
       kit.close()
       toast('已断开，密钥已从这个浏览器删除')
-    }, 'danger'))
+    }, 'danger'), ...mac())
   return choose()
 
-  // The voices that were made from recordings lie in the person's own account.
+  // What is kept of the voices in this account. Those in another one are still there.
+  function forgetVoices() {
+    const kept = JSON.parse(localStorage.getItem('artip-voices')) || {}
+    localStorage.setItem('artip-voices', JSON.stringify(Object.fromEntries(Object.entries(kept).filter(([, x]) => x.root !== now.root))))
+  }
+  // The voices that were made from films lie in the person's own account.
   async function clear() {
     const key = kit.token, list = await voices(now)
     if (key !== kit.token) return
     if (!list.length) {
-      localStorage.removeItem('artip-voices')
+      forgetVoices()
       return toast('百炼里没有 ArtIP 存的声音')
     }
     kit.ask('删除存在百炼的声音', '你的百炼账号里有 ' + list.length + ' 个由 ArtIP 提取的声音。删除后，下次口播会重新提取，不影响已经做好的作品。', async () => {
       for (const id of list) await dropVoice(now, id)
-      localStorage.removeItem('artip-voices')
+      forgetVoices()
       kit.close()
       toast('已删除 ' + list.length + ' 个声音')
     })
@@ -73,7 +80,7 @@ export function open(kit, { now, need = '', then, changed }) {
         row.append(kit.icon('next'))
         return row
       }), ...(kit.own ? [] : [el('p', 'tip', '不连接也能做：导入自己的视频，剪辑、换背景、加字幕和配乐，再导出成片。'), button('从视频创建 IP', () => document.getElementById('movieIP').click())]),
-      el('p', 'meta', kit.filedModels))
+      el('p', 'meta', kit.filedModels), ...mac())
   }
   function enter(id) {
     const { name } = services[id], x = facts[id], control = new AbortController()
@@ -85,7 +92,7 @@ export function open(kit, { now, need = '', then, changed }) {
       el('ol', 'notes', ...x.steps.map(([text, address]) => el('li', '', text + ' ', outside('打开', address)))),
       el('label', '', '密钥', field), ...(host ? [el('label', '', 'API Host', host)] : []),
       el('label', 'consent', always, '记住密钥，下次不用再填。公用电脑请不要勾选。'),
-      el('p', 'meta', '密钥只发给' + name + '。使用 AI 功能时，填写的文字、选用的图片和录音会发给它处理。请只用本人或已得到同意的人的形象和声音。'),
+      el('p', 'meta', '密钥只发给' + name + '。使用 AI 功能时，填写的文字、选用的图片' + (services[id].does.includes('talk') ? '、视频里的画面和一段声音' : '和视频里的画面') + '会发给它处理。请只用本人或已得到同意的人的形象和声音。'),
       button('检查并连接', async () => {
         const conn = await check(id, field.value, host ? host.value : '', control.signal)
         if (key !== kit.token) return

@@ -2,7 +2,7 @@
 // clothes and with gestures. The owner's Mac does it, or the service that a visitor has
 // connected. Both take the same steps, and each step can be heard or seen before the next:
 // the voice, the first picture, the film. A long text becomes several clips in one film.
-import { cloneVoice, voiceThere, speak, draw, model, prices, speechPrice, clipSeconds, yuan, services, readyVoices } from './services.js'
+import { cloneVoice, voiceThere, dropVoice, speak, draw, model, prices, speechPrice, clipSeconds, yuan, services, readyVoices } from './services.js'
 import { fitted } from './own.js'
 import { begin, send, watch, find, stock, stay } from './orders.js'
 
@@ -194,6 +194,7 @@ const cloud = (kit, conn) => ({
       const { sound, url, words } = await speak(conn, { voice, text: asSpoken(text, wish.says), mood: voiceMoods[wish.mood], rate: +wish.rate, signal }), seconds = await soundSeconds(sound)
       made.push({ key: reading(text, wish), text, seconds, parts: timedParts(text, words.map(({ share = 0, start, end, ...w }) => ({ ...w, start: start + share * seconds, end: end + share * seconds })), seconds, 0), sound, url, at: Date.now() })
       work.voices = [...(work.voices || []).filter((x) => x.key !== made.at(-1).key), made.at(-1)]
+      keepWork(work) // the page may go while the picture is painted
     }
     const out = list.map((x) => this.voiced(work, x, wish))
     for (const [i, { seconds }] of out.entries()) if (seconds < 2 || seconds + REST > 15)
@@ -218,17 +219,23 @@ const cloud = (kit, conn) => ({
   },
 })
 // The voice of a video is made once and stays in the account of the visitor. Another account does not
-// have it, and in the console or on another device it may have been deleted since.
+// have it, so there is a note for each, under the film and the address of the account. In the console
+// or on another device it may have been deleted since.
+const voicesOf = (film) => Object.entries(stored('artip-voices')).filter(([id]) => id.split(' ')[0] === film?.id).map(([, x]) => x)
 export async function filmVoice(kit, conn, film, signal, tell) {
-  const known = stored('artip-voices')[film.id]
-  if (known?.root === conn.root && await voiceThere(conn, known.voice, signal)) return known.voice
+  const known = voicesOf(film).filter((x) => x.root === conn.root).at(-1)
+  if (known && await voiceThere(conn, known.voice, signal)) return known.voice
   tell('正在从视频里提取声音，约半分钟…')
-  const { sound, seconds } = await speech(kit, film, signal), voice = await cloneVoice(conn, sound, signal)
-  localStorage.setItem('artip-voices', JSON.stringify({ ...stored('artip-voices'), [film.id]: { root: conn.root, voice, ...(seconds < 10 ? { short: Math.floor(seconds) } : {}) } }))
-  return voice
+  const { sound, seconds } = await speech(kit, film, signal), deleted = Error('这段视频已经删除，请另选一段。')
+  if (!kit.get(film.id)) throw deleted
+  return cloneVoice(conn, sound, signal, async (voice) => {
+    if (kit.get(film.id)) return localStorage.setItem('artip-voices', JSON.stringify({ ...stored('artip-voices'), [film.id + ' ' + conn.root]: { root: conn.root, voice, ...(seconds < 10 ? { short: Math.floor(seconds) } : {}) } }))
+    await dropVoice(conn, voice)
+    throw deleted
+  })
 }
 export const thinVoice = (film) => {
-  const { short } = stored('artip-voices')[film?.id] || {}
+  const short = voicesOf(film).at(-1)?.short
   return short ? '这段视频里说话的部分只有 ' + short + ' 秒，做出来的声音会不太像。换一段说话 10 秒以上的视频会更像。' : ''
 }
 function stored(name) {
@@ -313,6 +320,7 @@ const keepChoices = (change) => {
   Object.assign(last, change)
   try { localStorage.setItem(spot, JSON.stringify(last)) } catch { /* It stays in this window. */ }
 }
+const keepWork = (work) => stock.put({ ...work, id: 'talk', created: Date.now() }).catch(() => {})
 export const forget = async () => {
   if (work?.id) await request('remove', { talk_id: work.id }).catch(() => {})
   work = null
@@ -446,7 +454,7 @@ export function open(kit, conn) {
   const shape = pick([['portrait', '竖屏'], ['landscape', '横屏']], last.shape), hands = pick([['', '跟着台词'], ['few', '少一些']], last.hands)
   const desk = pick([['none', '不放东西'], ['plain', '合上的电脑'], ...(conn ? [] : [['apple', '合上的 MacBook Pro']])], last.desk), size = pick([['medium', '标准'], ['close', '近一些']], last.size), sharp = pick([['720P', '720P'], ['1080P', '1080P']], last.sharp)
   const hair = pick(hairs.map(([id, name]) => [id, name]), last.hair), voice = pick([['', '视频里的声音'], ...readyVoices], last.voice), rate = pick([['1', '正常'], ['0.9', '慢一些'], ['1.12', '快一些']], last.rate)
-  const grant = kit.consent('画面和声音里是我本人，或者我已告诉对方要用 AI 生成新的说话视频，并得到对方对此的单独同意。', kit.likeness(owner)), granted = grant.node.hidden
+  const grant = kit.likeness(() => films.find((x) => x.id === source.value))
   const count = el('p', 'meta'), status = el('p', 'tip'), result = el('div'), invented = () => !!films.find((x) => x.id === source.value)?.example
   const fields = [source, line, room, place, shown, wear, look, pose, mood, goods, shape, hands, desk, size, sharp, hair, voice, rate, grant.box]
   status.setAttribute('role', 'status')
@@ -503,7 +511,7 @@ export function open(kit, conn) {
     placeLabel.hidden = room.value !== 'words'
     shownLabel.hidden = room.value !== 'own'
     lookLabel.hidden = wear.value !== 'own'
-    grant.node.hidden = invented() || granted
+    grant.reset()
     try { count.textContent = told() } catch (err) { count.textContent = err.message }
     keepChoices({ ...wished(), source: source.value, text: line.value, look: look.value, place: place.value, shown: shown.value })
     priced()
@@ -519,11 +527,13 @@ export function open(kit, conn) {
     const text = line.value.trim(), film = kit.get(source.value), wish = asked()
     if (!text) throw Error('请填写台词。')
     if (kit.severe(text)) throw Error('台词包含高风险内容，请先修改' + kit.worst(text))
-    if (wish.room === 'words' && (!wish.place || kit.severe(wish.place))) throw Error('请写出想要的地方。')
+    if (wish.room === 'words' && !wish.place) throw Error('请写出想要的地方。')
+    if (wish.room === 'words') kit.drawable(wish.place, '场景的描述')
     if (wish.room === 'own' && !wish.place) throw Error('请先在 IP 页导入一张没有人的场景图片。')
-    if (wish.wear === 'own' && (!wish.look || kit.severe(wish.look))) throw Error('请写出想穿的衣服。')
+    if (wish.wear === 'own' && !wish.look) throw Error('请写出想穿的衣服。')
+    kit.drawable(wish.look, '衣服的描述')
     if (!film) throw Error('这段视频已经不在素材库里，请重新选择。')
-    if (!invented() && !grant.box.checked) {
+    if (!grant.box.checked) {
       grant.node.scrollIntoView?.({ block: 'center' })
       throw Error('请先确认可以使用这个形象和声音。')
     }
@@ -579,7 +589,7 @@ export function open(kit, conn) {
     } finally {
       job = null
       globalThis.removeEventListener?.('beforeunload', stay)
-      if (by.own && work) stock.put({ ...work, id: 'talk' }).catch(() => {})
+      if (by.own && work) keepWork(work)
       if (key === kit.token) {
         lock(false)
         tell('')
@@ -636,7 +646,7 @@ export function open(kit, conn) {
     })] : []), panel)
   }
   const film_ = async () => {
-    if (!invented() && !grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
+    if (!grant.box.checked) throw Error('请先确认可以使用这个形象和声音。')
     if (!fits()) throw Error('请先点“提取形象和声音”。')
     // The films belong to what was just seen and heard, and to this role.
     const { said, wish, asked: made, source: from, groups, ordered } = work, several = groups.length > 1
@@ -678,7 +688,8 @@ export function open(kit, conn) {
   function helper() {
     const about = input(last.about, '例如，介绍我家的手冲咖啡，请大家周末来坐坐', 300), long = pick([['15', '15 秒'], ['30', '30 秒'], ['50', '50 秒']], by.pieces > 1 ? '30' : '15'), notes = el('div'), yes = kit.writer.consent()
     const go = button('写一稿', async () => {
-      if (!about.value.trim() || kit.severe(about.value)) throw Error('请写一句想讲什么。')
+      if (!about.value.trim()) throw Error('请写一句想讲什么。')
+      if (kit.severe(about.value)) throw Error('这句话包含高风险内容，请先修改' + kit.worst(about.value))
       const before = line.value
       lock(true)
       go.textContent = '正在写…'

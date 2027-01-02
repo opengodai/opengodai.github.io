@@ -2,7 +2,7 @@
 // page loads, at once or later, come from the one set that was fetched together. A new version is
 // fetched beside the old one, all of it or nothing, and takes over when no other page is open.
 // The large parts for backgrounds and speech keep themselves, see load.js.
-const version = '0.10.0' // the same as in app.js and version.json, see tests/sw.mjs
+const version = '0.11.0' // the same as in app.js and version.json, see tests/sw.mjs
 const own = '/artip/', name = 'artip-page-' + version, most = 4e6
 const needed = ['', 'app.css', 'app.js', 'app.webmanifest', 'backdrop.js', 'check.js', 'connect.js', 'cutout-worker.js', 'cutout.js', 'dove.png', 'editor.txt', 'finish.js', 'hear-worker.js', 'hear.js', 'icon-192.png', 'judge.js', 'keep.js', 'load.js',
   'look.js', 'mediabunny.js', 'music.js', 'orders.js', 'own.js', 'policy.js', 'publish.js', 'render.js', 'services.js', 'speech.js', 'style.js', 'style.txt', 'talk.js', 'trouble.js',

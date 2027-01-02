@@ -363,6 +363,10 @@ function resultPart(kit) {
     kit.close()
     kit.go('create')
     kit.setStage(2)
+    const notes = document.getElementById('notes')
+    notes.open = true
+    notes.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    kit.toast('已写进“拍摄提示”，给拍摄时看。成片里的画面不会因此改变。')
   })
   function draw() {
     const pair = (a, b) => el('div', 'split', row(a), row(b))

@@ -87,6 +87,12 @@ export function place(views, picture, film) {
   if (Math.max(left, right) < base && scale < across) {
     // Both sides cut the person off. The film ends above that, or is filled from side to side.
     const above = Math.min(left, right), larger = above > top ? tall(above) : Infinity
+    // A selfie would fill a wide film with a face that loses its chin. It is shown as high as the
+    // film, like through a door, and the room beside it is blurred.
+    if (W > H && w < h && above - top < .45) {
+      scale = down / (base > .985 ? 1 : Math.max(base, .74))
+      return { scale, x: (W - w * scale) / 2, y: 0, door: true }
+    }
     if (larger < across) [base, scale] = [above, larger]
     else scale = across
   }
@@ -164,12 +170,25 @@ precision highp float;
 in vec2 at;
 uniform sampler2D picture, small, inside, outside, room;
 uniform vec4 crop, part;
+uniform float door;
 out vec4 color;
+vec3 blurred(vec2 p) {
+  vec3 sum = vec3(0);
+  for (int i = 0; i < 32; i++) {
+    float r = sqrt((float(i) + .5) / 32.), t = float(i) * 2.39996;
+    sum += textureLod(room, p + r * vec2(.022 * cos(t), .039 * sin(t)), 3.5).rgb;
+  }
+  return sum / 32.;
+}
 void main() {
   vec2 p = vec2(at.x, 1. - at.y);
   vec3 behind = texture(room, p).rgb;
   vec2 q = (p - part.xy) / part.zw;
-  if (any(lessThan(q, vec2(0))) || any(greaterThan(q, vec2(1)))) { color = vec4(behind, 1); return; }
+  if (any(lessThan(q, vec2(0))) || any(greaterThan(q, vec2(1)))) {
+    float far = max(part.x - p.x, p.x - part.x - part.z);
+    color = vec4(door > 0. ? blurred(p) * (.72 - .3 * exp(-90. * far)) : behind, 1);
+    return;
+  }
   vec3 c = texture(picture, crop.xy + q * crop.zw).rgb;
   vec4 f4 = texture(inside, q), b4 = texture(outside, q);
   vec3 f = f4.a > 0. ? f4.rgb / f4.a : c, b = b4.a > 0. ? b4.rgb / b4.a : c;
@@ -266,7 +285,7 @@ function openStage(width, height, room) {
       gl.viewport(0, 0, width, height)
       pass(composing, null, { picture: 0, small: now, room: 2, inside: 5, outside: 6,
         crop: [crop.x / picture.width, crop.y / picture.height, crop.width / picture.width, crop.height / picture.height],
-        part: [spot.x / width, spot.y / height, spot.width / width, spot.height / height] })
+        part: [spot.x / width, spot.y / height, spot.width / width, spot.height / height], door: [+!!spot.door] })
       return canvas
     },
     close() { gl.getExtension('WEBGL_lose_context')?.loseContext() },
@@ -311,7 +330,7 @@ export function openScene(room, name, signal, progress) {
     const crop = { x: left * share, y: top * share, width: wide * share, height: high * share }
     const found = await mine.find(picture, crop, fresh || alone)
     fresh = false
-    return stage.draw(picture, found, crop, { x: x + left * scale, y: y + top * scale, width: wide * scale, height: high * scale })
+    return stage.draw(picture, found, crop, { x: x + left * scale, y: y + top * scale, width: wide * scale, height: high * scale, door: spot.door })
   }
   return {
     compose,

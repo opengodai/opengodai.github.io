@@ -614,7 +614,8 @@ textarea {
   padding: 13px;
   margin: 7px 0 12px;
 }
-.more summary {
+.more summary,
+#notes > summary {
   font-weight: 600;
   padding: 10px 0;
   cursor: pointer;
@@ -1245,7 +1246,7 @@ html {
   padding: 0 4px;
   white-space: nowrap;
 }
-#direction summary {
+#notes details > summary {
   cursor: pointer;
   min-height: 44px;
   padding: 12px 0;

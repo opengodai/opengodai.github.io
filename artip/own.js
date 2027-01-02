@@ -18,7 +18,7 @@ const options = (kit, list) => {
 // One of the role's pictures to go by.
 function choice(kit, none) {
   const images = kit.assets('image'), field = options(kit, [[none, ''], ...images.map((x) => [x.name, x.id])])
-  return { field, get picture() { return images.find((x) => x.id === field.value)?.blob } }
+  return { field, get picture() { return images.find((x) => x.id === field.value) } }
 }
 // A picture as the models take it: a JPEG no larger than they read it, on white, because what was cut
 // out would stand on black, and without the place that a phone has written into the file. With a
@@ -57,20 +57,24 @@ function pictureSheet(kit, conn) {
   const words = Object.assign(el('textarea'), { maxLength: 1000, rows: 4, placeholder: '例如，一位三十岁左右的女老师站在明亮的教室里，白衬衫，微笑看着镜头' })
   const shape = options(kit, [...shapes, ['方形 1∶1', '1:1']]), from = choice(kit, '不用，直接生成'), status = el('p', 'tip'), control = new AbortController()
   status.setAttribute('role', 'status')
+  const rights = kit.likeness(() => from.picture)
   from.field.onchange = () => {
+    rights.reset()
     words.placeholder = from.field.value ? '例如，保持人物的脸和发型不变，换成深蓝色西装，背景换成茶室' : '例如，一位三十岁左右的女老师站在明亮的教室里，白衬衫，微笑看着镜头'
     make.textContent = '生成图片（' + yuan(cost(from.field.value)) + '）'
   }
   const grant = !conn && kit.consent('我同意将描述和选中的图片发送给 Agnes AI 生成图片。', 'picture-Agnes AI')
   const make = button('', async () => {
-    const text = words.value.trim(), fields = [words, shape, from.field, ...(grant ? [grant.box] : [])]
-    if (!text || kit.severe(text)) throw Error('请填写安全的图片描述。')
+    const text = words.value.trim(), fields = [words, shape, from.field, rights.box, ...(grant ? [grant.box] : [])]
+    if (!text) throw Error('请先填写图片描述。')
+    kit.drawable(text, '图片描述')
+    if (!rights.box.checked) throw Error('请先确认可以使用这张图片。')
     if (grant && !grant.box.checked) throw Error('请先同意把描述发送给 Agnes AI。')
     body.querySelector('.error')?.remove()
     for (const field of fields) field.disabled = true
     status.textContent = '正在生成，通常要半分钟到两分钟。关闭窗口就不再等待，已经发出的请求可能仍会计费。'
     try {
-      const blob = await by.paint({ words: text, pictures: from.picture ? [await fitted(from.picture)] : [], shape: shape.value, signal: control.signal })
+      const blob = await by.paint({ words: text, pictures: from.picture ? [await fitted(from.picture.blob)] : [], shape: shape.value, signal: control.signal })
       if (key !== kit.token) return
       kit.add('image', new File([blob], 'AI生成-' + by.make + '-' + Date.now() + '.png', { type: 'image/png' }), null,
         { note: 'AI 生成的图片，不是真实拍摄。保存时写入生成标识，用它导出的成片会带可见标识。' })
@@ -81,7 +85,7 @@ function pictureSheet(kit, conn) {
   }, 'primary')
   const key = show('AI 生成形象', ...(conn ? [] : [button('静态造型设计 · 从角色原片选帧', kit.agnes.scene)]), el('p', 'model', name), el('label', '', '描述', words),
     el('div', 'split', el('label', '', '画幅', shape), el('label', '', '照着这张图改', from.field)),
-    el('p', 'meta', '描述' + (cost() ? '和选中的图片会发给' + terms + '，费用计入你自己的账户，有免费额度时先用免费额度。' : '和选中的图片会发给' + terms + '，内容可能用于改进它的产品和模型。')), ...(grant ? [grant.node] : []), status, make)
+    el('p', 'meta', '描述' + (cost() ? '和选中的图片会发给' + terms + '，费用计入你自己的账户，有免费额度时先用免费额度。' : '和选中的图片会发给' + terms + '，内容可能用于改进它的产品和模型。')), rights.node, ...(grant ? [grant.node] : []), status, make)
   from.field.onchange()
   kit.cleanup = () => control.abort()
   words.focus()
@@ -91,19 +95,21 @@ function filmSheet(kit, conn) {
   const { el, button, show, body } = kit, { name } = services[conn.service], cost = prices[conn.service].film, control = new AbortController()
   const words = Object.assign(el('textarea'), { maxLength: 2000, rows: 5, placeholder: '写清楚谁、在哪里、做什么、镜头怎么动、有什么声音。例如，清晨的茶山，一位女士弯腰采茶，镜头慢慢推近，有鸟叫和风声' })
   const most = conn.service === 'agnes' ? 12 : 15, seconds = options(kit, Array.from({ length: most - 3 }, (_, i) => [i + 4 + ' 秒', String(i + 4)]))
-  const shape = options(kit, shapes), size = options(kit, Object.keys(cost).map((x) => [x, x])), first = choice(kit, '不用'), status = el('p', 'tip')
+  const shape = options(kit, shapes), size = options(kit, Object.keys(cost).map((x) => [x, x])), first = choice(kit, '不用'), rights = kit.likeness(() => first.picture), status = el('p', 'tip')
   seconds.value = conn.service === 'agnes' ? '10' : '5'
   shape.value = kit.draft().orientation === 'landscape' ? '16:9' : '9:16'
   status.setAttribute('role', 'status')
   const price = () => { make.textContent = '生成视频（' + yuan(cost[size.value] * seconds.value) + '）' }
   const make = button('', async () => {
-    const text = words.value.trim(), fields = [words, seconds, shape, size, first.field]
-    if (!text || kit.severe(text)) throw Error('请填写安全的画面描述。')
+    const text = words.value.trim(), fields = [words, seconds, shape, size, first.field, rights.box]
+    if (!text) throw Error('请先填写画面描述。')
+    kit.drawable(text, '画面描述')
+    if (!rights.box.checked) throw Error('请先确认可以使用这张图片。')
     body.querySelector('.error')?.remove()
     for (const field of fields) field.disabled = true
     status.textContent = '正在检查描述…'
     try {
-      const advice = await kit.check(text, control.signal), picture = first.picture && await fitted(first.picture, shape.value)
+      const advice = await kit.check(text, control.signal), picture = first.picture && await fitted(first.picture.blob, shape.value)
       const wish = { how: 'film', words: inChina(text), seconds: +seconds.value, shape: shape.value, size: size.value, picture }, like = JSON.stringify([conn.root, wish.words, seconds.value, shape.value, size.value, first.field.value])
       // The same words while their order is on its way would be a second one by mistake.
       const twin = kit.tasks.list().find((x) => x.like === like && x.pieces?.some((p) => p.sent && !p.id))
@@ -119,10 +125,11 @@ function filmSheet(kit, conn) {
     }
   }, 'primary')
   seconds.onchange = size.onchange = price
+  first.field.onchange = rights.reset
   price()
   const key = show('AI 生成视频', ...kit.taskRows(), el('p', 'model', name), el('label', '', '画面描述', words),
     el('div', 'split', el('label', '', '时长', seconds), el('label', '', '画幅', shape)), el('div', 'split', el('label', '', '画质', size), el('label', '', '第一帧用这张图', first.field)),
-    el('p', 'meta', (cost['720P'] ? '按 2026 年 12 月 29 日的标价估算，费用计入你自己的账户。' : '免费，但队列经常是满的。内容可能用于改进它的产品和模型。') + '生成的人物不会按文案说话，要说话请用 AI 口播。'), status, make)
+    el('p', 'meta', (cost['720P'] ? '按 2026 年 12 月 29 日的标价估算，费用计入你自己的账户。' : '免费，但队列经常是满的。内容可能用于改进它的产品和模型。') + '生成的人物不会按文案说话，要说话请用 AI 口播。'), rights.node, status, make)
   kit.cleanup = () => control.abort()
   words.focus()
 }
@@ -132,8 +139,8 @@ function voiceSheet(kit, conn) {
   const { el, button, show, body } = kit, d = kit.draft(), text = d.script.trim(), owner = { ...kit.current() }, control = new AbortController(), { signal } = control
   const films = kit.assets('video').filter((x) => !x.design || x.example), voice = options(kit, [...readyVoices.map(([id, name]) => [name, id]), ...films.map((x) => ['视频里的声音 · ' + x.name, 'film:' + x.id])])
   const mood = options(kit, [['亲切', 'warm'], ['沉稳', 'calm'], ['热情', 'lively'], ['严肃', 'serious']]), rate = options(kit, [['正常', '1'], ['慢一些', '0.9'], ['快一些', '1.12']])
-  const grant = kit.consent('声音是我本人的，或者我已得到对方同意，可以用来合成新的配音。', kit.likeness()), known = grant.node.hidden, status = el('p', 'tip'), result = el('div')
-  const film = () => films.find((x) => 'film:' + x.id === voice.value), fields = [voice, mood, rate, grant.box], cost = yuan(speechPrice(text) + prices[conn.service].check)
+  const film = () => films.find((x) => 'film:' + x.id === voice.value), grant = kit.likeness(film), status = el('p', 'tip'), result = el('div')
+  const fields = [voice, mood, rate, grant.box], cost = yuan(speechPrice(text) + prices[conn.service].check)
   let url
   status.setAttribute('role', 'status')
   const clear = () => {
@@ -143,11 +150,11 @@ function voiceSheet(kit, conn) {
   }
   const changed = () => {
     clear()
-    grant.node.hidden = known || !film() || !!film().example
+    grant.reset()
   }
   voice.onchange = mood.onchange = rate.onchange = changed
   const make = button('读出来（' + cost + '）', async () => {
-    if (film() && !film().example && !grant.box.checked) throw Error('请先确认可以使用这个声音。')
+    if (!grant.box.checked) throw Error('请先确认可以使用这个声音。')
     body.querySelector('.error')?.remove()
     clear()
     for (const field of fields) field.disabled = true

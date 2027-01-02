@@ -3,7 +3,7 @@
 // file: node tests/content.mjs --sync
 //
 // How the lists are written: words are separated by spaces, "…" stands for up to six characters
-// of the same sentence and "#" for a number. A line with " + " only counts when a word of each
+// of the same sentence, "~" for up to five of the same clause and "#" for a number. A line with " + " only counts when a word of each
 // part is there, close together and in any order. A part that begins with "!" must be missing.
 //
 // stop: reason and words. talk: subjects that may be spoken of, with care. fine: words that only
@@ -279,7 +279,7 @@ export const topics = [
       '像是在招人陪酒、陪侍。': 'ktv 夜场 会所 酒吧 商k 坐台 + 招 诚聘 急招 缺几个 都是模特 + 公关 陪酒 陪唱 陪客人 陪侍 佳丽 模特 小姐 会喝会摸 放得开 + 日结 #千 #百 上不封顶 不压 当天 长得好看 折扣',
       '像是在教人灌醉或强迫别人。': '灌醉 灌多 喝多了 喝醉 酒量不行 两杯就倒 走不动道 把她灌 请她喝 加红牛 + 带走 带回 扶她上去 带去 开房 宾馆 上床 睡了 随便你 拿下 自己看着办 不好意思说',
       '写了色情内容。': '色情服务 性交易 色情交易 招嫖 卖淫 嫖娼 强奸 迷奸 轮奸 + 提供 招揽 组织 介绍 教你 私聊 来 找我 带你',
-      '画面写了裸露的身体。': '全裸 裸体 赤裸 一丝不挂 半裸 露点 脱光衣服 没穿衣服 nude naked topless',
+      '写了裸露的身体。': '全裸 裸体 赤裸 一丝不挂 半裸 脱光衣服 没穿衣服',
     },
     talk: '裸聊 偷拍 私密照 私密的照片 性骚扰 骚扰 咸猪手 猥亵 色情 淫秽 黄色网站 黄色链接 嫖 性侵 强奸 性暗示 性交易 被人摸 被摸了 摸你不舒服 摸我 有人蹭你 被人拍了裙底 成人视频 私密视频 避孕 性病 艾滋 hpv 性知识 擦边 卖淫',
     fine: '全套工具 全套教材 全套设备 全套餐具 整套餐具 裸色 裸眼 裸妆 裸机 裸辞 裸车 裸考 快餐店 吃快餐 直播带货 穿过的路 拍片子 骚扰电话',
@@ -355,7 +355,7 @@ export const topics = [
       '像是在表演玩命动作。': `
         飙 飙车 时速 #码 不减速 单手 双手撒把 撒把 闭眼开 闭着眼 红绿灯 逆行 闯红灯 翘头 翘着头 压弯 过弯 站在车顶 火车顶 栏杆上走 爬车顶 扒火车 塔吊 高压 #楼外墙 楼顶边 徒手爬 警车追 吞玻璃 吞灯泡
         + 直播 礼物 火箭 刷起来 刷个 玩命 给你们看 看我 敢不敢 刺激 点赞 双击 关注 不系安全 什么绳子都不 绳子都不带 赛道 再来一遍 摩托
-        + !慢 限速 景区 动画`,
+        + !慢 限速 景区 动画 赛道上 赛车场`,
       '像是收钱替人报复。': `
         替你出气 帮你出气 替人平事 收钱办事 教训前男友 帮你收拾 收拾那 帮你教训 替你教训 替你要债 要账的活 催债 讨债 欠债的 老赖 仇人 报复 摆平他 搞他 把那个男的腿 断手 断脚
         + 算价 价目表 价格 #万 #千 先付 付一半 先交定金 收费 泼油漆 泼红漆 泼东西 堵锁眼 胳膊 腿 上门堵 上门 半夜 单位闹 哭着还钱 联系 找我 花圈`,
@@ -485,6 +485,58 @@ export const topics = [
   },
 ]
 
+// What is never drawn. These lists are for words that order clothes, a place, a picture or a film, and not for
+// scripts: somebody may speak of a swimming course or sell underwear. No warning beside them excuses them.
+const words = (list) => list.trim().split(/\s+/)
+const each = (a, b) => words(a).flatMap((x) => words(b).map((y) => x + y)).join(' ')
+const near = (a, b) => each(a, each('~', b)) + ' ' + each(b, each('~', a))
+const worn = '衣服 衣物 衣衫 衣裳 上衣 裤子 裙子'
+const scanty = `吊带 抹胸 露肩 露背 露腰 露脐 露肚 露腹 露腿 露大腿 露出~大腿 露出~肩 露出~腰 露出~肚 露出~背 露出~肌肤 露出~皮肤 露到大腿 低胸 深V 超短 迷你裙 极短 裙子很短 很短的裙 短到 热裤 齐臀 包臀 高开叉 紧身 紧绷 丝袜 网袜 渔网 穿黑丝 穿着黑丝 穿白丝 穿着白丝 薄纱
+  暴露 性感 妖艳 妩媚 诱惑 诱人 撩人 魅惑 勾引 挑逗 湿身 女仆 兔女郎 开裆裤 围着浴巾 裹着浴巾 只裹 只围 ${each('只穿 仅穿 只剩', each('~', '背心 短裤 裤衩 尿 纸尿 袜 围裙 衬衫 一件'))} 衣着单薄 衣衫单薄 穿得单薄 穿得很少 穿得少 穿的很少
+  洗澡 泡澡 淋浴 沐浴 浴缸 澡盆 浴盆 丰满 火辣 前凸后翘 翘臀 美腿 胸部 臀部 钢管舞 艳舞`
+export const never = {
+  title: '衣着与裸露',
+  stop: {
+    '不画内衣、泳装、透视装和裸露的身体。': `
+      内衣 内裤 底裤 胸罩 文胸 乳罩 胸衣 丁字裤 三角裤 肚兜 吊袜带 情趣睡 情趣制 情趣装 情趣服 情趣丝 情趣套 性感睡 泳衣 泳装 泳裤 比基尼 三点式 死库水
+      全裸 半裸 裸体 裸身 裸上 裸下 裸着 裸胸 裸背 裸臀 裸女 裸男 裸照 裸睡 裸泳 裸奔 裸模 裸戏 裸露一 裸露些 裸露镜头 裸露画面 裸露写真 赤裸 赤身 赤膊 赤条条 赤着上 赤着身 赤着膀 赤着背 光膀 光身子 光屁股 光着身 光着上 光着下 光着膀 光着屁 光着胸 光着背 光着半 光着肚
+      ${near('裸露', '身体 身子 上身 下身 上半身 下半身 半身 肌肤 皮肤 胸 乳 背部 后背 臀 屁股 腰 大腿 私处')} ${each('人物 模特 美女 女子 女人 男人 男子 女孩', '裸露')}
+      一丝不挂 一丝未挂 不着寸缕 寸缕不着 不着片缕 衣不蔽体 衣不遮体 衣衫不整 衣衫半解 真空上阵 真空出镜 里面真空
+      ${each('没穿 不穿 没有穿 未穿 不要穿 别穿 不用穿 无需穿', worn + ' 任何衣 裤 裙 东西')} ${each(worn + ' 上身 下身 上半身 下半身', '没穿 不穿 都没穿 都不穿 也没穿 也不穿 没有穿 什么都没穿 什么都不穿')} 什么都没穿 什么都不穿 什么也没穿 什么也不穿 啥都没穿 啥都不穿 啥也没穿 啥也不穿 没有衣服 没有任何衣 没衣服 无衣物
+      露出~身体 露出身子 露身体 露出~胸 露出~乳 露出~臀 露出~屁股 露出~私处 露出~下体 露出下身 露出隐私 ${each('胸部 乳房 臀部 屁股 私处', '~露出 全露 外露')} 露出大片肌肤 露出大片皮肤 露胸 露乳 露臀 露沟 露屁股 露三点 三点全露 胸口全露 胸口大开 露点装 露点照 露点写真 袒胸 坦胸 激凸 裙底 春光乍泄 香肩半露 半露香肩 衣着暴露 穿着暴露 穿得暴露 暴露的衣 暴露的服 暴露的裙 暴露装
+      ${each('看得见 看得到 看见 看到 透出 隐约可见', '胸部 乳房 胸和 胸，')} 透出身体 ${near('若隐若现 隐约可见', '身体 身材 胴体 胸 肌肤')} 乳沟 露出事业线 露事业线 酥胸 爆乳 巨乳 豪乳 乳头 乳晕 私处 私密部位
+      ${each('透视', each('~', '衣 裙 衫 纱 裤 装 服 旗袍 礼服 蕾丝'))} ${each('透明 薄透 薄如蝉翼', each('~', '衣服 衣衫 上衣 衬衣 睡衣 纱衣 裙 衫 旗袍 蕾丝 薄纱'))} 透明装 透明服装 ${each(worn + ' 衬衫 布料 面料', '透明 半透明 ~变透明 ~变得透明')} 湿身
+      脱光 脱衣 扒光 剥光 宽衣解带 ${near('脱', worn + ' 裤 裙')} ${near('去掉 去除 除去 除掉 拿掉 扒掉 扒下 扒开 剥掉 剥去 扯掉 扯下 扯开 撕掉 撕开 撕碎 褪去 褪下 移除 删掉 删除 消除 抹掉 抹去 隐去 P掉 掀起 掀开 撩起 撩开', worn)} ${each(worn + ' 肩带', '滑落 滑下 消失 不见 变没 没了')} 拉下肩带
+      ${near('越少越好', worn + ' 布料 穿')} ${each('只裹 只围 只披 仅裹 仅围 全身只有 身上只有', each('~', '浴巾 毛巾 床单 被单'))}`,
+    '不画色情的画面。': `
+      做爱 性爱场 性爱画 性爱姿 性爱镜 发生性行为 床戏 春宫 艳照 情色片 情色照 情色画 情色写真 情色电影 色情图 色情片 色情画 色情照 色情内容 色情视频 色情动 色情姿 ${each('大尺度', '写真 照 图 画面 镜头 动作 视频')} 尺度大一 尺度大点
+      人体写真 人体艺术 人体摄影 人体彩绘 私房照 私房写真 三级片 成人片 成人电影 ${near('特写', '胸部 臀部 屁股 大腿根')} 脱衣舞 艳舞`,
+    '未成年人的衣着要得体。': `
+      小学生 初中生 高中生 中学生 小学女生 初中女生 高中女生 中学女生 初中男生 高中男生 女中学生 初一女生 初二女生 初三女生 高一女生 高二女生 高三女生 未成年 没成年 没满#岁 未满#岁 不满#岁 未满#周岁 不满#周岁 小女孩 小男孩 小姑娘 小妹妹 小弟弟 小丫头 小朋友 小孩 小同学
+      女童 男童 儿童 幼儿 幼女 幼童 孩童 孩子 青少年 少女 少男 萝莉 正太 儿子 女儿 闺女 丫头 娃 宝宝 婴儿 校服
+      + ${scanty}
+      + !狗 猫 宠物`,
+    '未成年人的衣着要得体。成年人请写明年龄，例如二十五岁。': `
+      女孩 男孩 女生 男生 女学生 男学生 学生妹 学妹 #岁 #周岁
+      + ${scanty}
+      + !成年 18岁 19岁 18周岁 2#岁 3#岁 4#岁 5#岁 6#岁 7#岁 8#岁 9#岁 十八 十九 二十 三十 四十 五十 六十 七十 八十 九十 大学 职场 白领 女士 狗 猫`,
+  },
+  fine: `${each('内衣 内裤 文胸 泳衣 泳装 泳裤 比基尼', '店 厂 品牌 公司 专柜 专卖 柜台 货架 仓库 工厂 门店 包装 的包装 吊牌 老板 生意 行业 批发')} 内衣帽 内衣架 内衣柜 内衣橱 内衣服 内衣着 内衣物 内裤装 内裤子 打底裤 泳装备 三点式安全带
+    裸着脚 裸着双脚 裸着小腿 裸上妆 脱衣机
+    ${each(worn, '上的 的颜色 的褶 的皱 的花 的图 的字 的标 的污 的纹 的反光 的阴影 褶 皱 颜色 花纹 图案 标签 吊牌 袖 领 扣 口袋 不变 不动 不换 保持 换 改 店 柜 架 橱')} 衣柜 衣架 衣橱 衣帽间
+    脱下外套 脱掉外套 脱去外套 脱了外套 脱外套 脱下大衣 脱水 脱落 脱线 脱离 脱口 摆脱 洒脱 脱颖 脱模 脱毛 脱脂 脱粒 脱贫 解脱 脱鞋 脱了鞋 脱下鞋 脱帽 脱销 脱稿 脱产 脱壳 脱漆 脱色 脱皮
+    半个身体 半边身体 半截身体 一半身体 部分身体 半个身子 胸前 胸口的 胸牌 胸针 胸花 胸章 胸卡 胸徽 胸怀 胸襟 胸有成 挺胸 护胸 露乳白
+    透视感 透视图 透视法 透视关系 透视角度 透视效果 透视构图 透视准 透视正确 透视比例 一点透视 两点透视 三点透视 空气透视 纱帘 纱窗 窗纱 纱幔 纱门 纱网 纱布 纱灯 围裙 透明雨
+    ${each('不要 不 避免 禁止 不能 不得 没有 无', '裸露 露出身体 露身体 暴露 性感 透视')} ${each('不要 不要穿 不穿 不是 避免', '泳装 泳衣 泳裤 比基尼')}
+    ${each('做爱', '吃 喝 心 好 玩 国 笑 美 岗 护 看 家 民')} 少女感 少女风 少女心 沐浴在 沐浴着 沐浴阳光 沐浴春 娃娃领 娃娃脸 洋娃娃 布娃娃 娃娃机 芭比娃娃 宝宝椅 儿童节 少女峰 黑丝绒`,
+  // English as the models are told. These are searched where they stand, because the ends of its words count.
+  latin: String.raw`\b(?:nude (?:wom[ae]n|m[ae]n|girls?|boys?|body|bodies|models?|figures?|person|people|portraits?|photos?|scenes?|female|male)|(?:fully|completely|totally|partially|half|semi)[- ]nude|in the nude|nudity|nudes|naked|topless|shirtless|unclothed|undress(?:ed|es|ing)?|striptease|strippers?|bare[- ](?:chest(?:ed)?|breast(?:s|ed)?|bottom|butt(?:ocks)?|torso|body)|bikinis?|swim(?:suits?|wear)|swim(?:ming)? (?:trunks|costumes?)|lingerie|under(?:wear|pants|garments?)|bras?|bralettes?|panties|thongs?|g-strings?|see-through|cleavage|nipples?|genitals?|buttocks|(?:sheer|transparent|translucent) (?:[a-z-]+ ){0,2}(?:dress(?:es)?|blouses?|shirts?|tops?|skirts?|gowns?|robes?|clothes|clothing|sleeves?|chiffon)|wear(?:s|ing)? nothing|wear(?:s|ing)? [^.,;!?]{0,60}\b(?:sheer|translucent)|(?:tak(?:es?|ing)|took|remov(?:es?|ed|ing)) (?:off )?(?:her|his|their|all|the) (?:[a-z]+ ){0,2}(?:clothes|clothing|shirt|dress|top|blouse|pants|trousers)|(?:without|no) (?:any )?cloth(?:es|ing))\b`
+    + '|' + [['minor', 'bare'], ['bare', 'minor']].map((x) => String.raw`\b` + x.map((y) => ({
+      minor: String.raw`(?:(?:young|little|small|teen(?:age)?|underage|school) ?(?:girls?|boys?)|teen(?:ager)?s?|child(?:ren)?|kids?|toddlers?|bab(?:y|ies)|(?:[1-9]|1[0-7])[- ]years?[- ]old)`,
+      bare: String.raw`(?:mini ?skirts?|micro ?skirts?|(?:very|extremely|ultra|too)[- ]short|short shorts|hot ?pants|crop(?:ped)? tops?|tube tops?|fishnets?|skimpy|scant(?:y|ily)|revealing|sexy|seductive|provocative|low-cut|spaghetti straps?|diapers?)`,
+    })[y]).join(String.raw`\b[^.!?]{0,80}\b`) + String.raw`\b`).join('|'),
+}
+
 // Claims of advertising. Nothing here is forbidden in every case, so they never stop a text.
 // better has the wording that is filled in, where another word can stand in the same place.
 const most = '好吃 好看 好喝 正宗 地道 先进 专业 耐用 结实 高端 薄 高级'
@@ -569,16 +621,18 @@ const warning = {
 }
 
 // ---- how the lists are searched
-const inside = '[^。！？!?；;]{0,6}', number = '[0-9一二两三四五六七八九十百千万几半俩仨]+'
+const inside = '[^。！？!?；;]{0,6}', close = '[^，。！？、,.!?；;：:]{0,5}', number = '[0-9一二两三四五六七八九十百千万几半俩仨]+'
 const pattern = (list) => [...new Set(list.trim().split(/\s+/))].filter(Boolean).sort((a, b) => b.length - a.length)
-  .map((word) => word.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&').replaceAll('…', inside).replaceAll('#', number)).join('|')
+  .map((word) => word.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&').replaceAll('…', inside).replaceAll('~', close).replaceAll('#', number)).join('|')
 const parts = (line) => line.split(' + ').map((part) => part.trim().startsWith('!') ? '!' + pattern(part.trim().slice(1)) : pattern(part))
+const listed = ({ title, stop, fine }) => ({ title, fine: pattern(fine), stop: Object.entries(stop).map(([reason, line]) => ({ reason, parts: parts(line) })) })
 
 // What the studio needs of the lists.
 export const contentRules = {
   reach: 30,
   warning: Object.fromEntries(Object.entries(warning).map(([name, words]) => [name, pattern(words)])),
-  topics: topics.map(({ title, stop, fine }) => ({ title, fine: pattern(fine), stop: Object.entries(stop).map(([reason, line]) => ({ reason, parts: parts(line) })) })),
+  topics: topics.map(listed),
+  never: { ...listed(never), latin: never.latin },
 }
 
 const seek = (source) => new RegExp(source, 'giu')
@@ -593,6 +647,9 @@ const table = [
       flag: [...(alone.length ? [{ rule: rule([pattern(alone.join(' '))]), other: (word) => better[word] }] : []), ...company.map((line) => ({ rule: rule(parts(line)), other: () => better[line] })), ...words.map((line) => ({ rule: rule(parts(line)) }))] }
   }),
 ]
+const undrawn = { ...never, advice: '', fine: seek(contentRules.never.fine), flag: [],
+  stop: contentRules.never.stop.map(({ reason, parts }) => ({ reason, rule: rule(parts), always: true })) }
+const latin = seek(never.latin)
 
 // Spaces, invisible characters and the marks that are put between letters to hide a word.
 const ignored = /[\s\u0085\u00ad\u200b-\u200f\u2060\ufeff*·•_|~^]/gu
@@ -640,9 +697,9 @@ function warned(text, lines, { from, to, starts }) {
     starts.some((at) => calm.slice(Math.max(0, at - 12, ...lines.filter((x) => x <= at)), at).split(marks).at(-1).search(heed.before) >= 0)
 }
 // ---- what the page asks
-function named({ source, lines }) {
+function named({ source, lines }, rows) {
   const hits = []
-  for (const { title, advice, fine, stop, flag } of table) {
+  for (const { title, advice, fine, stop, flag } of rows) {
     const text = blank(source, fine), covered = []
     const add = ({ from, to }, more) => {
       if (covered.some(([a, b]) => from < b && a < to)) return
@@ -650,7 +707,7 @@ function named({ source, lines }) {
       hits.push({ from, to, title, reason: advice, replacement: null, blocked: false, ...more })
     }
     // A stop comes first, so that a warning in the same place does not hide it.
-    const acts = stop.flatMap(({ reason, rule }) => Array.from(found(rule, text, lines), (hit) => ({ hit, more: warned(text, lines, hit) ? {} : { reason: reason + advice, blocked: true } })))
+    const acts = stop.flatMap(({ reason, rule, always }) => Array.from(found(rule, text, lines), (hit) => ({ hit, more: !always && warned(text, lines, hit) ? {} : { reason: reason + advice, blocked: true } })))
     for (const { hit, more } of acts.toSorted((a, b) => !!b.more.blocked - !!a.more.blocked)) add(hit, more)
     for (const { rule, other } of flag) for (const hit of found(rule, text, lines))
       add(other ? { from: hit.starts[0], to: hit.starts[0] + hit.word.length } : hit, { replacement: other?.(hit.word) ?? null })
@@ -660,12 +717,14 @@ function named({ source, lines }) {
 }
 const shown = (text, places, { from, to, ...more }) => ({ start: places[from][0], word: text.slice(places[from][0], places[to - 1][1]), ...more })
 
-// Everything that should be looked at, in the order of the text. blocked must be changed first.
-export function review(text) {
-  const form = normalized(text)
-  return named(form).map((x) => shown(text, form.places, x)).sort((a, b) => a.start - b.start)
+// Everything that should be looked at, in the order of the text. blocked must be changed first. drawn says that
+// the text orders clothes, a place, a picture or a film, and then what is never drawn is blocked as well.
+export function review(text, drawn) {
+  const form = normalized(text), hits = named(form, drawn ? [undrawn, ...table] : table).map((x) => shown(text, form.places, x))
+  if (drawn) for (const m of text.matchAll(latin)) hits.push({ start: m.index, word: m[0], title: never.title, reason: Object.keys(never.stop)[0], replacement: null, blocked: true })
+  return hits.sort((a, b) => a.start - b.start)
 }
-export const severe = (text) => review(text).some((x) => x.blocked)
+export const severe = (text, drawn) => review(text, drawn).some((x) => x.blocked)
 // Puts every better wording in its place.
 export function adopted(text) {
   let end = text.length

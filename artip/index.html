@@ -198,6 +198,20 @@
           <div class="card" id="backdrop" hidden></div>
           <div class="card">
             <div class="line">
+              <b>拍摄参考</b
+              ><button id="link" class="accent">
+                <i data-icon="link"></i>参考视频风格
+              </button>
+            </div>
+            <select id="reference" aria-label="参考视频"></select>
+            <div id="clip"></div>
+            <div id="originalFile"></div>
+            <button id="shoot" class="accent">打开提词器跟拍</button>
+          </div>
+          <details class="card" id="notes">
+            <summary>拍摄提示</summary>
+            <p class="tip">写给拍摄的人和 AI 看，不会改变成片里的画面。要换背景，用最上面的“换背景”。</p>
+            <div class="line">
               <b>导演提示</b
               ><button class="accent" data-mode="director">
                 AI 编排 <i data-icon="spark"></i>
@@ -210,18 +224,7 @@
               maxlength="2000"
               placeholder="写下节奏、运镜或表演要求，或让 DeepSeek 编排…"
             ></textarea>
-          </div>
-          <div class="card">
-            <div class="line">
-              <b>拍摄参考</b
-              ><button id="link" class="accent">
-                <i data-icon="link"></i>参考视频风格
-              </button>
-            </div>
-            <select id="reference" aria-label="参考视频"></select>
-            <div id="clip"></div>
-            <div id="originalFile"></div>
-            <details id="direction" open>
+            <details id="direction">
               <summary>镜头、场景与人物表现</summary>
               <div class="styles">
                 <label
@@ -279,15 +282,7 @@
               <button class="accent" id="planDirections">解析要求并核对剪辑</button>
               <button class="accent" id="designDirections">按以上要求设计静态造型</button>
             </div>
-            <small
-              >提示用于拍摄和分镜。本机剪辑保留原片画面。<button
-                id="shoot"
-                class="primary"
-              >
-                打开提词器跟拍
-              </button></small
-            >
-          </div>
+          </details>
         </div>
         <div class="stage" id="stage3" hidden>
           <div class="card">

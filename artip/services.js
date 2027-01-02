@@ -39,6 +39,8 @@ const bailianHost = /(?:https?:\/\/)?(llm-[a-z0-9]+)\.cn-beijing\.maas\.aliyuncs
 const agnesRoots = ['https://api.agnes-ai.cn', 'https://apihub.agnes-ai.cn', 'https://apihub.agnes-ai.com']
 
 const problem = (kind, message) => Object.assign(Error(message), { name: 'ServiceProblem', kind })
+// Asked again a little later, it may be answered.
+export const passing = (err) => ['busy', 'network', 'unclear'].includes(err.kind)
 const wait = (ms, signal) => new Promise((resolve, reject) => {
   signal?.throwIfAborted()
   const stop = () => { clearTimeout(id); reject(signal.reason) }
@@ -88,8 +90,10 @@ function explain(service, status, text) {
 }
 const theirs = (message) => message ? '（服务商的原话：' + message.slice(0, 160) + '）' : ''
 
-// One request. A connection that breaks and a refusal by a gateway look the same to a page.
-async function call({ service, key }, url, { body, headers = {}, signal, seconds = 90, read = 'json', seen } = {}) {
+// One request. A connection that breaks and a refusal by a gateway look the same to a page. gone is
+// what somebody has disconnected since, perhaps in another window.
+async function call({ service, key, gone }, url, { body, headers = {}, signal, seconds = 90, read = 'json', seen } = {}) {
+  if (gone) throw problem('key', 'AI 服务刚刚断开或换过，这一步没有发出去。请先复制写好的文字，关闭后重新打开再试。')
   const stop = new AbortController(), give = () => stop.abort(signal.reason)
   signal?.throwIfAborted()
   signal?.addEventListener('abort', give, { once: true })
@@ -149,13 +153,15 @@ async function order(conn, body, headers, { known = [], looking, sending }) {
     return { id: await findFilm(conn, { model: body.model, words, sent, known }), model: body.model }
   }
 }
+// The page waits two minutes for the answer to an order. What has not become a task a little later never will.
+export const settled = 150000
 // Looks for a clip whose number has not come, in the list of what the account has ordered within a
 // day: https://help.aliyun.com/zh/model-studio/manage-asynchronous-tasks . Only a finished task
 // tells its words. Agnes has no list.
 export async function findFilm(conn, { model, words, sent, known = [] }, pauses = [3, 7, 15, 30]) {
   const { name } = services[conn.service], same = (text) => text.replace(/\s/g, '') === words?.replace(/\s/g, '')
   if (conn.service !== 'bailian') throw problem('unclear', name + '没有明确回答。任务可能已经创建，但查不到编号。现在免费，可以重新提交。')
-  let read = false
+  let read = false, several = 0, last
   for (const pause of pauses) try { // a new task may be listed a moment later
     await wait(pause * 1000)
     const rows = []
@@ -166,16 +172,24 @@ export async function findFilm(conn, { model, words, sent, known = [] }, pauses 
       pages = reply.total_page || 1
     }
     read = true
-    const near = rows.filter((x) => x.gmt_create > from - 30000 && x.gmt_create < from + 150000 && !known.includes(x.task_id)), open = []
+    const near = rows.filter((x) => x.gmt_create > from - 30000 && x.gmt_create < from + settled && !known.includes(x.task_id)), open = []
+    let waits = false
     for (const { task_id } of near) {
       const { output } = await call(conn, bailianTasks + '/' + encodeURIComponent(task_id), { seconds: 30 }), said = output?.orig_prompt
-      if (typeof said !== 'string') open.push(task_id)
-      else if (same(said)) return task_id
+      if (typeof said !== 'string') {
+        open.push(task_id)
+        waits ||= !['FAILED', 'CANCELED'].includes(output?.task_status)
+      } else if (same(said)) return task_id
     }
     if (open.length === 1) return open[0]
-  } catch (err) { if (err.name !== 'ServiceProblem') throw err }
-  throw Object.assign(problem('unclear', read ? name + '没有明确回答，它的任务列表里也没有找到。这段视频可能已经提交并计费，请先在控制台查看，再决定是否重新提交。'
-    : '连接中断，还不知道' + name + '有没有收到这次提交。请等网络恢复后再查一次，先不要重新提交。'), { read })
+    several = waits ? open.length : 0 // what failed costs nothing
+  } catch (err) {
+    if (err.name !== 'ServiceProblem') throw err
+    last = err
+    if (!passing(err)) break
+  }
+  throw Object.assign(problem('unclear', several ? name + '的任务列表里有 ' + several + ' 个任务可能是这段视频，还分不清是哪一个。请先不要重新提交，等几分钟再查一次。' : read ? name + '没有明确回答，它的任务列表里也没有找到。这段视频可能已经提交并计费，请先在控制台查看，再决定是否重新提交。'
+    : '还不知道' + name + '有没有收到这次提交，请先不要重新提交，稍后再查一次。没有查到的原因：' + last.message), { read: read && !several })
 }
 // Server-sent events: one JSON object after each "data:". An answer without a stream is one object.
 async function events(res, service) {
@@ -299,30 +313,39 @@ async function upload(conn, blob, name, use, signal) {
   return 'oss://' + key
 }
 
-// A voice of its own from 10 to 20 seconds of speech. It stays in the account of the person.
-export async function cloneVoice(conn, sample, signal) {
-  const ask = (input) => patient(() => call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input }, signal, seconds: 120 }), signal, { small: true }) // free
-  const made = await ask({ action: 'create_voice', target_model: models.bailian.voice, prefix: 'artip', audio: await dataURL(sample), language_hints: ['zh'], max_prompt_audio_length: 20, enable_preprocess: true })
-  const id = made.output?.voice_id
+// A voice of its own from 10 to 20 seconds of speech. It stays in the account of the person, so made()
+// hears of it at once and not only when it can be used. For the same reason the request is not broken
+// off on its way: nobody would know of the voice. One that was turned down is of no use and goes.
+export async function cloneVoice(conn, sample, signal, made) {
+  const input = { action: 'create_voice', target_model: models.bailian.voice, prefix: 'artip', audio: await dataURL(sample), language_hints: ['zh'], max_prompt_audio_length: 20, enable_preprocess: true }
+  signal?.throwIfAborted()
+  const { output } = await patient(() => call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input }, seconds: 120 }), signal, { small: true }) // free
+  const id = output?.voice_id
   if (!id) throw problem('refused', '百炼没有提取出声音，请再试一次。')
+  await made?.(id)
+  if (await voiceThere(conn, id, signal)) return id
+  await dropVoice(conn, id).catch(() => {})
+  throw problem('sample', '这段录音没有通过审核或不够清楚，请换一段只有一个人说话、没有音乐的录音。')
+}
+// Whether a voice can be used. A new one is waited for while 百炼 is at work on it. An older one may
+// have been deleted since, in the console or with another device.
+export async function voiceThere(conn, id, signal) {
   for (let n = 0; n < 60; n++) {
-    const { output } = await ask({ action: 'query_voice', voice_id: id })
-    if (output?.status === 'OK') return id
-    if (output?.status !== 'DEPLOYING') throw problem('sample', '这段录音没有通过审核或不够清楚，请换一段只有一个人说话、没有音乐的录音。')
+    const status = await patient(() => call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'query_voice', voice_id: id } }, signal }), signal, { small: true })
+      .then(({ output }) => output?.status, (err) => { if (err.kind !== 'refused') throw err })
+    if (status !== 'DEPLOYING') return status === 'OK'
     await wait(1500, signal)
   }
   throw problem('busy', '百炼还在处理这段录音，请过一会儿再试。')
 }
-// A voice may have been deleted since, in the console or with another device.
-export const voiceThere = (conn, id, signal) =>
-  call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'query_voice', voice_id: id } }, signal })
-    .then(({ output }) => output?.status === 'OK', (err) => { if (err.kind === 'refused') return false; throw err })
 export async function voices(conn, signal) {
   const { output } = await call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'list_voice', prefix: 'artip', page_size: 100, page_index: 0 } }, signal })
   return (output?.voice_list || []).map((x) => x.voice_id).filter((x) => typeof x === 'string')
 }
+// One that is not there any more counts as deleted.
 export const dropVoice = (conn, id, signal) =>
-  call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'delete_voice', voice_id: id } }, signal })
+  call(conn, conn.root + '/api/v1/services/audio/tts/customization', { body: { model: models.bailian.enroll, input: { action: 'delete_voice', voice_id: id } }, signal, seconds: 20 })
+    .catch(async (err) => { if (err.kind !== 'refused' || await voiceThere(conn, id, signal)) throw err })
 
 // Voices that 百炼 brings along: https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list
 export const readyVoices = [['longanlingxin_v3.1', '龙安灵心（女声）'], ['longanhuan_v3.1', '龙安欢（女声）'], ['longanfengyue_v3.1', '龙安风悦（女声）'], ['xunanchuan_v3.1', '许南川（男声）']]
@@ -448,7 +471,8 @@ export async function fetchFilm(conn, task, url, signal) {
       signal?.throwIfAborted()
       throw problem('network', '网页没有取到这段视频，可能是网络中断，也可能是阿里云不让网页读取。请再取一次，还是不行就打开视频，自己保存。')
     })
-    if (!res.ok) throw problem('refused', '视频的地址已经失效。')
+    if ([403, 404].includes(res.status)) throw problem('expired', '视频的地址已经失效。百炼只保留 24 小时，过后就取不回来了。')
+    if (!res.ok) throw problem('unclear', '阿里云暂时没有交出这段视频，请稍后再取一次。')
     return res.blob()
   })
 }

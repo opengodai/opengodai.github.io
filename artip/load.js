@@ -24,12 +24,20 @@ async function bytes(file, count) {
   const store = await shelf().catch(() => null)
   let last
   for (const url of file.urls) {
-    let at = 0
+    let at = 0, silence
+    const job = new AbortController()
+    // A host that sends nothing for so long is left for the next one.
+    const wait = () => {
+      clearTimeout(silence)
+      silence = setTimeout(() => job.abort(Error(url + ' is silent')), 20000)
+    }
     try {
-      const res = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' })
+      wait()
+      const res = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', signal: job.signal })
       if (!res.ok) throw Error(url + ' ' + res.status)
       const data = new Uint8Array(file.size), reader = res.body.getReader()
       for (let part; !(part = await reader.read()).done;) {
+        wait()
         if (at + part.value.length > file.size) throw Error(url + ' is longer than expected')
         data.set(part.value, at)
         at += part.value.length
@@ -42,9 +50,9 @@ async function bytes(file, count) {
     } catch (err) {
       count(-at)
       last = err
-    }
+    } finally { clearTimeout(silence) }
   }
-  throw Error('组件没有下载完整，请检查网络后重试。', { cause: last })
+  throw Error('下载中断了，组件没有取回完整。请检查网络，或换一个网络，再点一次。', { cause: last })
 }
 // ONNX Runtime with its binary, which parts() has brought.
 export async function runtime(name, wasmBinary) {
