@@ -2,7 +2,7 @@ import { review, severe, adopted, provenance, keptMark, textMark, markText, unma
 import { keep, follow, agree, keepPlace, lastPlace } from './keep.js'
 import { trouble, unreadable, uneven } from './trouble.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.11.0',
+  version = '0.11.1',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -6803,11 +6803,15 @@ const lessons = [
   ['加字幕，保存成片', '看完点“加字幕，保存成片”，在“作品”里下载。发布时请勾选“内容由 AI 生成”。', 'knit'],
 ]
 function lesson() {
-  const film = Object.assign(media('video', '/artip/samples/demo.mp4'), { className: 'extract', poster: '/artip/samples/demo.jpg', preload: 'none' })
-  film.onerror = () => film.remove() // a studio of one's own has no sample film
-  show('新手教程', film, el('p', 'meta', '示例片由 AI 生成，人物是虚构的，声音和画面都不是真实拍摄。'),
+  // A studio of one's own has neither film, and a part that does not load leaves no black field.
+  const films = [['guide', '看一遍完整的做法，不到一分钟。'], ['demo', '这样做出来的一条片子。两段都由 AI 生成，人物是虚构的，声音和画面都不是真实拍摄。']].map(([name, text]) => {
+    const film = Object.assign(media('video', '/artip/samples/' + name + '.mp4'), { className: 'extract', poster: '/artip/samples/' + name + '.jpg', preload: 'none' }), part = el('div', '', film, el('p', 'meta', text))
+    film.onerror = () => part.remove()
+    return part
+  })
+  show('新手教程', films[0],
     ...(worker('talk') ? [] : [el('p', 'tip', '没有 AI 账号也能做：导入自己的视频，剪辑、换背景、加字幕和配乐，再导出成片。'), button('从视频创建 IP', pickMovie)]),
-    ...lessons.map(([title, text, picture], i) => el('div', 'step', Object.assign(el('img'), { src: '/artip/samples/' + picture + '.jpg', alt: '', loading: 'lazy' }), el('div', '', el('b', '', i + 1 + ' ' + title), el('p', 'meta', text + (i === 1 && !worker('talk') ? '第一次要先连上你自己的 AI 账号，页面会一步步说明。' : ''))))),
+    films[1], ...lessons.map(([title, text, picture], i) => el('div', 'step', Object.assign(el('img'), { src: '/artip/samples/' + picture + '.jpg', alt: '', loading: 'lazy' }), el('div', '', el('b', '', i + 1 + ' ' + title), el('p', 'meta', text + (i === 1 && !worker('talk') ? '第一次要先连上你自己的 AI 账号，页面会一步步说明。' : ''))))),
     el('div', 'do', button('开始做一条', () => start('talk'), 'primary')))
 }
 $('lesson').onclick = $('help').onclick = lesson

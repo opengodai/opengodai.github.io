@@ -75,7 +75,13 @@ export async function open(kit, job) {
     if (now === turn) ctx.drawImage(draft, 0, 0)
   }
   const choose = (rail, tile) => { for (const b of rail.children) b.setAttribute('aria-pressed', String(b === tile)) }
-  title.oninput = () => { if (picture) paint() }
+  let written = '', later // written: what stands in the pictures already. The small ones follow the title a moment after the last letter.
+  const tiles = () => { for (const tile of styles.children) sample(tile.firstChild, tile.look, title.value || '标题', written ? undefined : picture).catch(() => {}) }
+  title.oninput = () => {
+    if (picture) paint()
+    clearTimeout(later)
+    later = setTimeout(tiles, 400)
+  }
   const save = button('保存封面', async () => {
     if (kit.severe(title.value)) throw Error('标题包含高风险内容，请先修改。')
     const shown = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .94))
@@ -111,7 +117,7 @@ export async function open(kit, job) {
     render = await import('/artip/render.js')
     const visual = kit.get(job.visual)
     filmByAI = await render.markedMP4(job.blob)
-    let why = '原素材已经删除。', written = '', found = visual && await fromMaterial(kit, visual, job, signal, (text) => { status.textContent = text }).catch((err) => { why = err.message })
+    let why = '原素材已经删除。', found = visual && await fromMaterial(kit, visual, job, signal, (text) => { status.textContent = text }).catch((err) => { why = err.message })
     signal.throwIfAborted()
     if (!found?.list.length) {
       // The film has its own mark in the corner.
@@ -147,9 +153,10 @@ export async function open(kit, job) {
       })
       tile.append(called[id])
       tile.setAttribute('aria-pressed', String(id === look))
+      tile.look = id
       styles.append(tile)
-      sample(small, id, title.value || '标题', written ? undefined : picture).catch(() => {})
     }
+    tiles()
   } catch (err) {
     if (key !== kit.token) return
     status.remove()
