@@ -2,7 +2,7 @@ import { review, severe, adopted, provenance, keptMark, textMark, markText, unma
 import { keep, follow, agree, keepPlace, lastPlace } from './keep.js'
 import { trouble, unreadable, uneven } from './trouble.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.11.2',
+  version = '0.11.3',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -36,6 +36,8 @@ function icon(name) {
   i.innerHTML = '<svg viewBox="0 0 24 24"><path d="' + icons[name] + '"/></svg>'
   return i
 }
+globalThis.artipReady = true // see start.js
+$('offline').hidden = true
 document
   .querySelectorAll('i[data-icon]')
   .forEach((i) => i.replaceWith(icon(i.dataset.icon)))
@@ -5862,7 +5864,8 @@ function startSpeech() {
   const d = draft(), original = d.script
   if (!current()) throw Error('请先在 IP 页建立角色，再为它配音。')
   if (d.cuts) throw Error('请先退出分段剪辑，避免新配音与画面时间轴冲突。')
-  const spoken = speechInput(original), text = original.trim(), folded = foldSpeech(text)
+  // What the offline voice has no sound for, such as ￥ or ℃, is no matter for the service of a visitor.
+  const spoken = visitor ? foldSpeech(speechText(original)) : speechInput(original), text = original.trim(), folded = foldSpeech(text)
   if ([text, folded, spoken].some((s) => severe(s))) throw Error('文案包含高风险内容，请先修改' + (worst(text) || '。'))
   const hits = review(text)
   // Expansion changes positions. If there is a new review item, show it
@@ -5938,13 +5941,16 @@ function speakPercent(text) {
 }
 // Keep this transport alphabet aligned with SpeechInput.java. A valid string
 // can still contain a word or pronunciation absent from the voice dictionary.
-function speechInput(original) {
+function speechText(original) {
   const text = original.replace(/^[ \t\r\n　]+|[ \t\r\n　]+$/g, '')
   if (!text) throw Error('请先输入需要朗读的文案。')
   if (text.length > 240)
     throw Error('配音限 240 字，请按段落精简。原文已保留。')
   if (/[【】]/u.test(text)) throw Error('请补全占位文字并移除占位括号。')
-  const spoken = foldSpeech(text)
+  return text
+}
+function speechInput(original) {
+  const text = speechText(original), spoken = foldSpeech(text)
   // The verified frontend adds 呣 and 嗯. 噷 occurs only in 恶噷噷.
   const missing = '兙兡嗧桛烪瓧瓰瓱瓼甅覅'
   const word = /[\u4e00-\u9fa5A-Za-z0-9]/u
@@ -6862,6 +6868,8 @@ const kit = {
   // The films that are being made. orders.js looks after those of a visitor's own service.
   tasks: { list: videoTasks, keep: keepVideoTasks, changed() { labelStudio(); cloudList() } },
   labelled, inspect: videoReview, talkAgain, turn(role) { active = role; draw() },
+  // A description that was refused is written anew from what stood there.
+  filmAgain: (film, goods) => own ? withRole(async () => (await import('/artip/own.js')).open(kit, own, 'film', { film, goods })) : start('film'),
   // A clip that the owner's Mac makes is noted at once, and shown if its sheet is still open.
   follow(task, key) {
     task.created = Date.now()

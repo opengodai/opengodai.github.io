@@ -42,7 +42,7 @@ function put(id, value) {
 // The summary before the export names the music, and without a text what the film consists of.
 const summary = () => kit.setStage(3, false)
 // A greeting and a name come first in most texts and say nothing as a title.
-const greeting = /^(?:(?:大家|各位|(?:各位)?(?:朋友|家人|老铁|姐妹|宝子|同学|家长|老师|老板)们?|[你您]们?)(?:早上|上午|中午|下午|晚上)?好[呀啊哇]?|哈喽|嗨|hello|hi|欢迎(?:来到|光临)[^，,。！？!?\n]*|我(?:是|叫)(?![一个做])[^，,。！？!?\n]{1,6})(?=[，,。！？!?、\s]|$)[，,。！？!?、\s]*/iu
+const greeting = /^(?:(?:大家|各位|(?:各位)?(?:朋友|家人|老铁|姐妹|宝子|同学|家长|老师|老板)们?|[你您]们?)(?:早上|上午|中午|下午|晚上)?好[呀啊哇]?|哈喽|嗨|hello|hi|欢迎(?:来到|光临)[^，,。！？!?\n]*|我(?:是|叫)(?![一个做])[^，,。！？!?\n]{1,6})(?=[，,。！？!?、\s]|$|我[是叫]|欢迎)[，,。！？!?、\s]*/iu
 export function firstSentence(text) {
   let rest = text.trim()
   for (let next; (next = rest.replace(greeting, '').trim()) && next !== rest;) rest = next

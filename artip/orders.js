@@ -347,6 +347,7 @@ export function watch(kit, id) {
     if (lost.length) nodes.push(button('再查一次', () => watch(kit, id), 'primary'))
     for (const x of lost) if (x.looked) nodes.push(unless([x], button('不等了，重新提交' + named([x]) + price([x]), more(() => put(x, { sent: 0, why: '' })))))
     if (open.length && !lost.length) nodes.push(unless(open, button((open.some((x) => x.failed) ? '重新提交' : '提交') + named(open) + price(open), more(), 'primary')))
+    if (open.length && !film.talk && !bare.has(open[0].key)) nodes.push(button('修改描述', async () => kit.filmAgain(film, await stock.get(place(open[0].key)))))
     if (open.length && film.talk) nodes.push(button('修改台词或画面', async () => kit.talkAgain(film, film.talk, await Promise.all(list.map((x) => stock.get(place(x.key)))))))
     for (const x of which('made')) {
       if (!x.address) continue

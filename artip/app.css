@@ -890,6 +890,10 @@ dialog p {
   overflow-wrap: anywhere;
   margin: 8px 0;
 }
+#offline button {
+  display: block;
+  margin-top: 10px;
+}
 audio,
 video,
 dialog img {

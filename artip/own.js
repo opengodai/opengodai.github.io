@@ -1,13 +1,14 @@
 // Pictures and clips by the AI service that a visitor has connected with a key of their own.
 // The owner's Mac draws pictures in the same sheet, with the key that it keeps.
 import { services, model, prices, speechPrice, yuan, dataURL, draw, speak, readyVoices } from './services.js'
-import { begin, send, watch } from './orders.js'
+import { begin, drop, send, watch } from './orders.js'
 
 // The models paint the faces and streets of Europe when nobody tells them where they are.
 const elsewhere = /外国|老外|外籍|欧美|[东西南北]欧|欧洲|非洲|[南北拉]美|[美英法德韩泰]国|日本|印度|俄罗斯|意大利|西班牙|中东|巴黎|伦敦|纽约|东京|首尔|白人|黑人|混血|金发|碧眼|foreign|western|europe|america|africa|japan|korea|india|french|german|italian|british|blond/i
 // Food, styles and places here whose names only look like those of another country, as in people.go.
 const named = /[美英法意日韩西欧]式|(?:瑞士|荷兰|法国|德国|意大利|土耳其|韩国|日本|印度|泰国|越南|美国|加拿大|北欧|新西兰|巴西)(?:卷|豆|梧桐|面|菜|料理|烤肉|香肠|啤酒|红酒|咖啡|飞饼|香水|火腿|香米|榴莲|大杏仁|鹅|奶粉|风|进口)|[江云海湖河济淮西东]南美|[江湖河西东]北美|[今明当即近每]日本|明白人|白人参/g
-export const inChina = (words) => elsewhere.test(words.replace(named, '')) ? words : words + '\n画面里如果有人物，都是当代中国人，环境也是今天的中国。画面里没有多余的文字。'
+const here = '\n画面里如果有人物，都是当代中国人，环境也是今天的中国。画面里没有多余的文字。'
+export const inChina = (words) => elsewhere.test(words.replace(named, '')) ? words : words + here
 
 const shapes = [['竖屏 9∶16', '9:16'], ['横屏 16∶9', '16:9']]
 const options = (kit, list) => {
@@ -50,12 +51,21 @@ const byKey = (conn) => ({
   name: services[conn.service].name, cost: (given) => prices[conn.service].picture + (given ? prices[conn.service].given : 0), terms: services[conn.service].name, make: model(conn.service, 'picture'),
   paint: ({ words, ...wish }) => draw(conn, { words: inChina(words), ...wish }),
 })
-export const open = (kit, conn, kind) => ({ picture: pictureSheet, film: filmSheet, voice: voiceSheet })[kind](kit, conn)
+export const open = (kit, conn, kind, again) => ({ picture: pictureSheet, film: filmSheet, voice: voiceSheet })[kind](kit, conn, again)
+// What was typed stays until it is used, also when the sheet is closed or the page is loaded again.
+function kept(field, name) {
+  const read = () => { try { return JSON.parse(localStorage.getItem('artip-words')) || {} } catch { return {} } }
+  const write = (text) => { try { localStorage.setItem('artip-words', JSON.stringify({ ...read(), [name]: text })) } catch { /* It stays in this window. */ } }
+  field.value = read()[name] || ''
+  field.oninput = () => write(field.value)
+  return () => write('')
+}
 
 function pictureSheet(kit, conn) {
   const { el, button, show, body } = kit, by = conn ? byKey(conn) : onMac(kit), { name, cost, terms } = by
   const words = Object.assign(el('textarea'), { maxLength: 1000, rows: 4, placeholder: '例如，一位三十岁左右的女老师站在明亮的教室里，白衬衫，微笑看着镜头' })
   const shape = options(kit, [...shapes, ['方形 1∶1', '1:1']]), from = choice(kit, '不用，直接生成'), status = el('p', 'tip'), control = new AbortController()
+  kept(words, 'picture') // a picture is often made again with a few other words
   status.setAttribute('role', 'status')
   const rights = kit.likeness(() => from.picture)
   from.field.onchange = () => {
@@ -91,13 +101,20 @@ function pictureSheet(kit, conn) {
   words.focus()
 }
 
-function filmSheet(kit, conn) {
+// again: a film that was refused, and what it was to be made from.
+function filmSheet(kit, conn, again) {
   const { el, button, show, body } = kit, { name } = services[conn.service], cost = prices[conn.service].film, control = new AbortController()
   const words = Object.assign(el('textarea'), { maxLength: 2000, rows: 5, placeholder: '写清楚谁、在哪里、做什么、镜头怎么动、有什么声音。例如，清晨的茶山，一位女士弯腰采茶，镜头慢慢推近，有鸟叫和风声' })
   const most = conn.service === 'agnes' ? 12 : 15, seconds = options(kit, Array.from({ length: most - 3 }, (_, i) => [i + 4 + ' 秒', String(i + 4)]))
   const shape = options(kit, shapes), size = options(kit, Object.keys(cost).map((x) => [x, x])), first = choice(kit, '不用'), rights = kit.likeness(() => first.picture), status = el('p', 'tip')
   seconds.value = conn.service === 'agnes' ? '10' : '5'
   shape.value = kit.draft().orientation === 'landscape' ? '16:9' : '9:16'
+  const used = kept(words, 'film')
+  if (again?.goods) {
+    const { text, words: sent, seconds: long, shape: form, size: fine, from = '' } = again.goods
+    words.value = text || sent.replace(here, '')
+    for (const [field, value] of [[seconds, String(long)], [shape, form], [size, fine], [first.field, from]]) if (Array.from(field.options || field.children).some((x) => x.value === value)) field.value = value
+  }
   status.setAttribute('role', 'status')
   const price = () => { make.textContent = '生成视频（' + yuan(cost[size.value] * seconds.value) + '）' }
   const make = button('', async () => {
@@ -110,14 +127,16 @@ function filmSheet(kit, conn) {
     status.textContent = '正在检查描述…'
     try {
       const advice = await kit.check(text, control.signal), picture = first.picture && await fitted(first.picture.blob, shape.value)
-      const wish = { how: 'film', words: inChina(text), seconds: +seconds.value, shape: shape.value, size: size.value, picture }, like = JSON.stringify([conn.root, wish.words, seconds.value, shape.value, size.value, first.field.value])
+      const wish = { how: 'film', text, from: first.field.value, words: inChina(text), seconds: +seconds.value, shape: shape.value, size: size.value, picture }, like = JSON.stringify([conn.root, wish.words, seconds.value, shape.value, size.value, first.field.value])
       // The same words while their order is on its way would be a second one by mistake.
       const twin = kit.tasks.list().find((x) => x.like === like && x.pieces?.some((p) => p.sent && !p.id))
       const film = { id: twin?.id || kit.uid(), own: conn.service, model: model(conn.service, 'film'), seconds: seconds.value, note: text.length > 40 ? text.slice(0, 39) + '…' : text, like, created: Date.now(), ...(advice ? { advice } : {}), pieces: [{ key: kit.uid(), seconds: +seconds.value, price: cost[size.value] * seconds.value }] }
       if (!twin) {
         await begin(kit, film, [wish])
+        if (again) await drop(kit, again.film.id) // nothing was paid for it
         send(kit, [film.id])
       }
+      used()
       if (key === kit.token) watch(kit, film.id)
     } finally {
       for (const field of fields) field.disabled = false
