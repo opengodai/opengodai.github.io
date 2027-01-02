@@ -47,7 +47,7 @@ async function look(kit) {
       if (share < 1) mine.bar.value = share
       else mine.bar.removeAttribute('value')
     })
-    const canvas = await preview(visual, { ...d, seconds: Math.max(1, Math.min(60, +d.seconds || 10)), font: 'off', scene: behind }).finally(() => behind.close())
+    const canvas = await preview(visual, { ...d, title: '', seconds: Math.max(1, Math.min(60, +d.seconds || 10)), font: 'off', scene: behind }).finally(() => behind.close())
     if (work === mine) shown = { key, canvas }
   } catch (err) {
     if (work !== mine) return

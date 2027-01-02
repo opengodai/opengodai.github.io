@@ -1155,7 +1155,8 @@ html {
 #sheetBody .small.dark {
   margin: 8px 0;
 }
-#sheetBody .split > * {
+#sheetBody .split > *,
+#sheetBody .split > .primary {
   margin: 0;
 }
 #sheetBody .split + .meta {

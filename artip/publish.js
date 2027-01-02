@@ -5,6 +5,8 @@ import { firstSentence } from './finish.js'
 import { markText, another } from './policy.js'
 
 const fps = 30, spread = [.03, .14, .26, .38, .5, .62, .74, .86, .96]
+// Other moments for each time that other pictures are asked for.
+const spreadOf = (turn) => turn ? spread.map((x) => +((x + turn * .618) % 1).toFixed(3)).sort((a, b) => a - b) : spread
 // The clearest of some pictures, not all from one moment.
 async function clearest(kit, frames, signal) {
   const small = document.createElement('canvas'), found = []
@@ -19,11 +21,12 @@ async function clearest(kit, frames, signal) {
     copy.getContext('2d').drawImage(canvas, 0, 0, copy.width, copy.height)
     found.push({ copy, at: found.length, score: kit.frameQuality(pen.getImageData(0, 0, 96, 96).data, 96, 96) })
   }
-  return found.sort((a, b) => b.score - a.score).slice(0, 5).sort((a, b) => a.at - b.at).map((x) => x.copy)
+  const [best] = found.sort((a, b) => b.score - a.score)
+  return Object.assign(found.slice(0, 5).sort((a, b) => a.at - b.at).map((x) => x.copy), { best: best?.copy })
 }
 // Pictures from the material have neither subtitles nor a mark. The person stands in the room of the film.
 // corner is what a cover made from them has to say: whether AI has made the picture or the room, not the voice.
-async function fromMaterial(kit, visual, { recipe = {} }, signal, tell) {
+async function fromMaterial(kit, visual, { recipe = {} }, signal, tell, moments) {
   if (recipe.backdrop && !kit.rooms[recipe.backdrop] && !kit.get(recipe.backdrop)) throw Error('背景图片已经删除。')
   const { stills, filmFacts, opening, markedMP4, markedPicture, markWords } = await import('/artip/render.js')
   const scene = recipe.backdrop ? await (await import('/artip/backdrop.js')).scene(kit, recipe, signal, tell) : undefined
@@ -37,7 +40,7 @@ async function fromMaterial(kit, visual, { recipe = {} }, signal, tell) {
       return { corner, list: [canvas] }
     }
     const { seconds } = await filmFacts(visual.blob), long = Math.min(seconds, +recipe.seconds || seconds)
-    const shares = spread.map(recipe.cuts ? (x) => { const c = recipe.cuts[Math.floor(x * recipe.cuts.length)]; return (c.start + c.end) / 2 / fps / seconds } : (x) => x * long / seconds)
+    const shares = moments.map(recipe.cuts ? (x) => { const c = recipe.cuts[Math.floor(x * recipe.cuts.length)]; return (c.start + c.end) / 2 / fps / seconds } : (x) => x * long / seconds)
     return { corner, list: await clearest(kit, stills(visual.blob, [...new Set(shares)].filter((x) => x >= 0 && x < 1).sort((a, b) => a - b), scene, recipe), signal) }
   } finally { scene?.close() }
 }
@@ -75,15 +78,20 @@ export async function open(kit, job) {
     if (now === turn) ctx.drawImage(draft, 0, 0)
   }
   const choose = (rail, tile) => { for (const b of rail.children) b.setAttribute('aria-pressed', String(b === tile)) }
-  let written = '', later // written: what stands in the pictures already. The small ones follow the title a moment after the last letter.
+  let written = '' // what stands in the pictures already
   const tiles = () => { for (const tile of styles.children) sample(tile.firstChild, tile.look, title.value || '标题', written ? undefined : picture).catch(() => {}) }
+  // A moment after the last letter the small covers follow the title, and what the lists say stands below the text.
+  const soon = (work) => { let wait; return () => { clearTimeout(wait); wait = setTimeout(work, 400) } }
+  const said = el('div'), titled = soon(() => { tiles(); said.replaceChildren(...hints(title.value)) }), worded = soon(() => notes.replaceChildren(...hints(words.value)))
   title.oninput = () => {
     if (picture) paint()
-    clearTimeout(later)
-    later = setTimeout(tiles, 400)
+    titled()
   }
+  // Both texts go out with the film, so they are looked at like its own: the worst is stopped, the rest is named.
+  const allowed = (text, what) => { if (kit.severe(text)) throw Error(what + '包含高风险内容，请先修改' + kit.worst(text)) }
+  const hints = (text) => [...new Set(kit.review(text).map((x) => '“' + x.word + '”：' + x.reason + (x.replacement ? '可以改成“' + x.replacement + '”。' : '')))].slice(0, 6).map((x) => el('p', 'riskNote', x))
   const save = button('保存封面', async () => {
-    if (kit.severe(title.value)) throw Error('标题包含高风险内容，请先修改。')
+    allowed(title.value, '标题')
     const shown = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .94))
     const url = URL.createObjectURL(marked ? await render.markPicture(shown) : shown), link = kit.download(url, name + '-封面.jpg')
     body.append(link)
@@ -99,11 +107,14 @@ export async function open(kit, job) {
       if (key !== kit.token) return
       words.value = text
       wrote(text, true)
-      notes.replaceChildren(...risks.map((x) => el('p', 'riskNote', x)))
+      notes.replaceChildren(...risks.map((x) => el('p', 'riskNote', x)), ...hints(text))
     } finally { ask.textContent = 'AI 写标题和话题' }
   }, 'accent'), notes = el('div')
-  const key = show('封面和发布', canvas, status, shots, el('label', '', '封面标题', title), styles, save,
+  let more
+  const others = button('换一批', () => more(), 'accent'), choice = Object.assign(el('div', 'line', el('b', '', '画面'), others), { hidden: true })
+  const key = show('封面和发布', canvas, status, choice, shots, el('label', '', '封面标题', title), said, styles, save,
     el('div', 'line', el('b', '', '发布文字'), ask), words, notes, ...(yes ? [yes.node] : []), button('复制文字', async () => {
+      allowed(words.value, '发布文字')
       await navigator.clipboard.writeText(wordsByAI ? markText(words.value) : words.value)
       kit.toast(wordsByAI ? '已复制，最后一行写明内容由 AI 生成' : '已复制')
     }), remind,
@@ -111,17 +122,22 @@ export async function open(kit, job) {
     kit.download(kit.src(job), film.name, '下载视频'))
   words.setAttribute('aria-label', '发布文字')
   words.onpaste = (e) => e.stopPropagation() // here a text keeps its mark
-  words.oninput = () => wrote(words.value, wordsByAI && !another(before, words.value))
+  words.oninput = () => {
+    wrote(words.value, wordsByAI && !another(before, words.value))
+    worded()
+  }
   kit.cleanup = () => control.abort()
   try {
     render = await import('/artip/render.js')
     const visual = kit.get(job.visual)
     filmByAI = await render.markedMP4(job.blob)
-    let why = '原素材已经删除。', found = visual && await fromMaterial(kit, visual, job, signal, (text) => { status.textContent = text }).catch((err) => { why = err.message })
+    const own = (tell, batch = 0) => fromMaterial(kit, visual, job, signal, tell, spreadOf(batch)), finished = (batch = 0) => clearest(kit, render.stills(job.blob, spreadOf(batch)), signal)
+    let why = '原素材已经删除。', batch = 0, found = visual && await own((text) => { status.textContent = text }).catch((err) => { why = err.message })
     signal.throwIfAborted()
-    if (!found?.list.length) {
+    const ofFilm = !found?.list.length
+    if (ofFilm) {
       // The film has its own mark in the corner.
-      found = { list: await clearest(kit, render.stills(job.blob, spread), signal), marked: filmByAI }
+      found = { list: await finished(), marked: filmByAI }
       written = [recipe.font !== 'off' && '字幕', recipe.title?.trim() && '标题'].filter(Boolean).join('和')
       if (written) title.value = ''
     }
@@ -129,17 +145,26 @@ export async function open(kit, job) {
     if (!found.list.length) throw Error('没有取到画面，请直接下载视频。')
     ;({ corner, marked = !!corner } = found)
     wrote(words.value, wordsByAI)
-    shots.append(...found.list.map((x) => {
+    const offer = (list) => shots.replaceChildren(...list.map((x) => {
       const small = Object.assign(el('canvas'), { width: wide ? 240 : 135, height: wide ? 135 : 240 }), tile = button(small, () => {
         picture = x
         choose(shots, tile)
         return paint()
       })
       fill(small.getContext('2d'), x)
+      tile.setAttribute('aria-pressed', String(x === picture))
       return tile
     }))
-    picture = found.list[0]
-    choose(shots, shots.children[0])
+    picture = found.list.best || found.list[0]
+    offer(found.list)
+    choice.hidden = found.list.length < 2
+    more = async () => { // the chosen one stays, and stands first
+      others.textContent = '正在挑…'
+      try {
+        const list = ofFilm ? await finished(++batch) : (await own((text) => { others.textContent = text }, ++batch)).list
+        if (key === kit.token) offer([picture, ...list])
+      } finally { others.textContent = '换一批' }
+    }
     await paint()
     if (found.corner === undefined) status.textContent = why + '画面取自成片' + (written ? '，上面已有' + written + '，封面标题先空着。' : '。')
     else status.remove()

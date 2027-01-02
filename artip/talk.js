@@ -320,10 +320,15 @@ const keepChoices = (change) => {
   Object.assign(last, change)
   try { localStorage.setItem(spot, JSON.stringify(last)) } catch { /* It stays in this window. */ }
 }
-const keepWork = (work) => stock.put({ ...work, id: 'talk', created: Date.now() }).catch(() => {})
-export const forget = async () => {
-  if (work?.id) await request('remove', { talk_id: work.id }).catch(() => {})
-  work = null
+const keepWork = (work) => work.gone || stock.put({ ...work, id: 'talk', created: Date.now() }).catch(() => {})
+// What was made from a film goes with it, also what is being made at this moment. from says which films go.
+export const forget = async (from = () => true) => {
+  const made = work || await stock.get('talk')
+  if (!made || !from(made.source)) return
+  made.gone = true
+  work = job ? { gone: true } : null
+  await stock.drop(['talk'])
+  if (made.by === 'mac') await request('remove', { talk_id: made.id }, AbortSignal.timeout(5000)).catch(() => {}) // it clears its folder after a day as well
 }
 // What another sheet has found, such as the style of a film or the settings of an earlier clip,
 // for the next one of these. goods is what the pieces of that clip were made from.
@@ -527,6 +532,9 @@ export function open(kit, conn) {
     const text = line.value.trim(), film = kit.get(source.value), wish = asked()
     if (!text) throw Error('请填写台词。')
     if (kit.severe(text)) throw Error('台词包含高风险内容，请先修改' + kit.worst(text))
+    // How a word is read was written down for another text, and may say something else in this one.
+    const aloud = asSpoken(text, last.says)
+    if (kit.severe(aloud)) throw Error('按现在的读法，台词包含高风险内容，请先修改' + kit.worst(aloud))
     if (wish.room === 'words' && !wish.place) throw Error('请写出想要的地方。')
     if (wish.room === 'words') kit.drawable(wish.place, '场景的描述')
     if (wish.room === 'own' && !wish.place) throw Error('请先在 IP 页导入一张没有人的场景图片。')
@@ -564,6 +572,7 @@ export function open(kit, conn) {
       step('正在检查台词…')
       const advice = await kit.check(text, signal), aloud = asSpoken(text, last.says)
       if (aloud !== text) await kit.check(aloud, signal)
+      run.goes = by.own // from here on a step is finished although the sheet is closed
       if (!mine()) work = { by: by.id, source: film.id, ...await by.take(film, live, step) }
       if (again === 'voice' || work.spoken !== spokenAs(text, wish)) {
         delete work.spoken
@@ -595,7 +604,7 @@ export function open(kit, conn) {
         tell('')
         priced()
       } else if (run.end) run.end(failed)
-      else if (by.own && !failed) kit.toast('声音和画面做好了，点开“AI 口播”就能看到')
+      else if (by.own && !failed && !work.gone) kit.toast('声音和画面做好了，点开“AI 口播”就能看到')
     }
   }
   // What is there for the text and the choices as they are now.
@@ -735,7 +744,7 @@ export function open(kit, conn) {
     clear()
     if (job?.tell !== tell) return
     Object.assign(job, { tell: null, end: null })
-    if (by.own) kit.toast('窗口关了，正在做的这一步会做完并留下来')
+    if (job.goes) kit.toast('窗口关了，正在做的这一步会做完并留下来')
   }
   // What was made before, or is being made since the sheet was closed.
   if (by.own) loaded ||= stock.get('talk').then((x) => { work ||= x || null })

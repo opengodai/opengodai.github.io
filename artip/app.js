@@ -2,7 +2,7 @@ import { review, severe, adopted, provenance, keptMark, textMark, markText, unma
 import { keep, follow, agree, keepPlace, lastPlace } from './keep.js'
 import { trouble, unreadable, uneven } from './trouble.js'
 const $ = (id) => document.getElementById(id),
-  version = '0.11.1',
+  version = '0.11.2',
   email = 'OpenGodAI@gmail.com'
 const icons = {
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
@@ -42,6 +42,7 @@ document
 function on(e, fn) {
   e.onclick = async () => {
     e.disabled = true
+    if (body.contains(e)) body.querySelector('.error')?.remove() // it was about the press before
     try {
       await fn()
     } catch (err) {
@@ -573,18 +574,27 @@ function remove(item) {
   const matches = (x) => !localToneRow(x) && (x.id === item.id || x.role === item.id)
   const confirmed = records.filter(matches)
   const films = pendingFilms().filter((j) => j.role === item.id)
+  const goes = (id) => confirmed.some((x) => x.id === id), makes = videoTasks().filter((x) => x.role === item.id || goes(x.saved)), open = makes.filter((x) => !x.saved)
   const number = (kind) => confirmed.filter((x) => x.kind === kind).length, used = all('job').filter((j) => [j.visual, ...['speaker', 'music', 'backdrop'].map((k) => j.recipe?.[k])].includes(item.id)).length
   const gone = [[number('job'), ' 条成片'], [saved(item).length, ' 份草稿'], [+!!drafts.get(item.id)?.script.trim(), ' 份没写完的文案'], [number('video'), ' 段视频'],
-    [number('image'), ' 张图片'], [number('voice'), ' 段声音'], [number('music'), ' 首配乐'], [films.length, ' 条旧任务记录']].filter(([n]) => n).map((x) => x.join('')).join('、')
+    [number('image'), ' 张图片'], [number('voice'), ' 段声音'], [number('music'), ' 首配乐'], [open.length, ' 段还没取回的 AI 视频'], [films.length, ' 条旧任务记录']].filter(([n]) => n).map((x) => x.join('')).join('、')
   askVoices(
     '删除' + (item.kind === 'role' ? '角色「' + item.name + '」' : item.kind === 'job' ? '成片' : '素材'),
     (item.kind === 'role' ? gone ? '一起删除的有 ' + gone + '。' : '这个角色下面还没有内容。'
       : '只删除“' + nameOf(item) + '”。' + (item.kind === 'job' ? '它的素材和草稿会留下。' : used ? '用它做的 ' + used + ' 条成片会留下，改稿再做时要另选素材。' : '')) +
-      '删除后不能恢复，需要的文件请先保存。',
-    (id) => confirmed.some((x) => x.id === id),
+      '删除后不能恢复，需要的文件请先保存。' + (open.length ? '还没取回的视频以后也取不回来' + (open.some((x) => x.own === 'bailian') ? '，已经扣的费用不退。' : '。') : ''),
+    goes,
     async () => {
+      // Loaded before anything is gone. What AI 口播 has made from these films shows the same person.
+      const [talk, orders] = androidApp ? [] : await Promise.all([import('/artip/talk.js'), import('/artip/orders.js')])
+      if (open.some((x) => orders?.busy(x.id))) throw Error('这个角色有一段视频正在提交，请等提交完再删除。')
       await deleteSnapshot(confirmed, matches)
       drafts.delete(item.id)
+      await talk?.forget(goes)
+      for (const task of makes) {
+        if (madeHere(task.model) && !task.saved) dropClip(task).catch(() => {}) // it lies on the Mac
+        await orders?.drop(kit, task.id)
+      }
       if (films.length)
         localStorage.setItem(
           'artip-film',
@@ -1327,7 +1337,7 @@ function ipPage() {
   $('start').replaceChildren(speaks || (!r && !androidApp) ? '让人物说话' : r ? '去创作' : '创建 IP', icon('arrow'))
   $('start').onclick = () => speaks || (!r && !androidApp) ? start('talk').catch(error) : r ? go('create') : roleForm()
   $('lesson').hidden = androidApp || !!r
-  $('sample').hidden = !!face
+  $('sample').hidden = !!face && !face.design
   $('tiles').replaceChildren(
     ...Object.entries(types).filter(([, x]) => x[1]).map(([kind, [title, verb]]) => {
       const b = button(icon(kind), () => withRole(() => add(kind)), 'tile')
@@ -3398,8 +3408,8 @@ function keepNote(d, r = current()) {
 // An unfinished text that makes room for another one goes to the drafts of its role, unless it is
 // there or in a finished film already. The answer tells the person so.
 async function putAway(id) {
-  const d = drafts.get(id), role = get(id), text = JSON.stringify(editSettings(d))
-  const same = (x) => !!x && JSON.stringify(editSettings(x)) === text
+  const d = drafts.get(id), role = get(id), text = JSON.stringify(editSettings(d)), before = { font: 'white', place: 'low' } // of works that do not name a style, see reopen()
+  const same = (x) => !!x && JSON.stringify(editSettings({ ...blank(), ...before, ...editSettings(x) })) === text // a work of an earlier version has fewer settings
   if (!d?.script.trim() || saved(role).some((x) => same(x.recipe)) || all('job').some((x) => x.role === id && same(x.recipe))) return ''
   if (saved(role).length >= 30) throw Error('「' + role.name + '」的草稿已经存满 30 份，放不下没写完的文案。请先删除几份草稿。')
   await keepNote(d, role)
@@ -4276,7 +4286,8 @@ function answersOfRoles() {
 }
 async function request(data, signal) {
   const helper = assistant(), local = helper === 'Claude'
-  if (!helper || data.consent !== true) throw Error('本次请求未获授权，未发送文案。')
+  if (!helper) throw Error('AI 服务已经断开，未发送文案。请重新连接后再试。')
+  if (data.consent !== true) throw Error('本次请求未获授权，未发送文案。')
   if (worker('text') === 'own') {
     const { consent: _, ...material } = data
     const [{ ask }, rules] = await Promise.all([import('/artip/services.js'), fetch('/artip/editor.txt').then((res) => res.ok ? res.text() : Promise.reject(Error('页面文件没有载入，请刷新后再试。')))])
@@ -4425,7 +4436,7 @@ function aiSheet(mode) {
       if (!granted.box.checked || !readableText(input.value))
         throw Error('请填写内容并确认本次处理')
       if (mode !== 'review' && [input.value, notes, input.value + '\n' + notes].some(severe))
-        throw Error('输入包含高风险内容，请先复核和修改。')
+        throw Error('输入包含高风险内容，请先修改' + worst(input.value + '\n' + notes))
       // Another sheet would end the request.
       input.readOnly = granted.box.disabled = terms.disabled = true
       submit.textContent = helper + ' 处理中…'
@@ -4486,8 +4497,8 @@ function aiSheet(mode) {
         const ready = () => {
           if (!currentView(view)) return false
           if (!validDraft()) staleData()
-          if (!readableText(result.value) || severe(result.value))
-            throw Error('当前内容不可采用或复制，请先复核并修改。')
+          if (!readableText(result.value)) throw Error('当前内容不可采用或复制，请先复核并修改。')
+          if (severe(result.value)) throw Error('内容包含高风险信息，请先修改' + worst(result.value))
           if (needsReview() && !reviewed.box.checked) throw Error('请先核对提示和文字。')
           return true
         }
@@ -5538,6 +5549,10 @@ function useTalk(film, line) {
   return true
 }
 function videoReview(task, original, smooth, problem, ...more) {
+  if (!current()) { // the last role was deleted while the film was made
+    roleForm(false, () => videoReview(task, original, smooth, problem, ...more))
+    return toast('视频做好了。请先给角色起个名字，再核对和保存')
+  }
   const clip = smooth || original, name = (task.talk ? 'AI口播-' : 'AI视频-') + task.model + '-' + task.created
   // What the model drew stays in the studio until somebody wants that file as well.
   const control = new AbortController(), { signal } = control
